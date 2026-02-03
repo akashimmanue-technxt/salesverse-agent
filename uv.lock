@@ -1148,6 +1148,7 @@ dependencies = [
     { name = "langchain-openai" },
     { name = "langgraph" },
     { name = "langgraph-checkpoint-mongodb" },
+    { name = "langgraph-cli", extra = ["inmem"] },
     { name = "langgraph-sdk" },
     { name = "python-dotenv" },
 ]
@@ -1174,6 +1175,7 @@ requires-dist = [
     { name = "langchain-openai", specifier = ">=0.2.1" },
     { name = "langgraph", specifier = ">=1.0.0,<2.0.0" },
     { name = "langgraph-checkpoint-mongodb", specifier = ">=0.3.1" },
+    { name = "langgraph-cli", extras = ["inmem"], specifier = ">=0.4.7" },
     { name = "langgraph-sdk", specifier = ">=0.1.32" },
     { name = "mypy", marker = "extra == 'dev'", specifier = ">=1.11.1" },
     { name = "python-dotenv", specifier = ">=1.0.1" },

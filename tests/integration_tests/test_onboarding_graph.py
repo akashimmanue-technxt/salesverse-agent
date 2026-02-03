@@ -8,11 +8,11 @@ from langchain_core.messages import HumanMessage
 
 from onboarding_agent.context import Context
 from onboarding_agent.graph import (
-    KYC_UPLOAD_SUCCESS_NOTE,
     ONBOARDING_TOOLS,
     builder,
     process_attached_kyc,
 )
+from onboarding_agent import prompts
 from onboarding_agent.state import State
 from onboarding_agent import tools
 
@@ -34,6 +34,16 @@ def test_onboarding_graph_binds_update_customer() -> None:
 def test_onboarding_graph_binds_upload_kyc_document() -> None:
     """Graph includes upload_kyc_document in ONBOARDING_TOOLS so the model can upload KYC when customer exists."""
     assert tools.upload_kyc_document in ONBOARDING_TOOLS
+
+
+def test_onboarding_graph_binds_step4_step6_tools() -> None:
+    """Graph includes send_preview_email, upload_signature, send_to_underwriting, proceed_to_payment, send_payment_link_email, complete_payment."""
+    assert tools.send_preview_email in ONBOARDING_TOOLS
+    assert tools.upload_signature in ONBOARDING_TOOLS
+    assert tools.send_to_underwriting in ONBOARDING_TOOLS
+    assert tools.proceed_to_payment in ONBOARDING_TOOLS
+    assert tools.send_payment_link_email in ONBOARDING_TOOLS
+    assert tools.complete_payment in ONBOARDING_TOOLS
 
 
 @pytest.mark.skipif(
@@ -262,6 +272,40 @@ async def test_get_customer_products_mocked(mock_client_class) -> None:
 
 
 @patch("onboarding_agent.tools.httpx.AsyncClient")
+async def test_get_customer_products_with_personalization_params_mocked(mock_client_class) -> None:
+    """Test get_customer_products includes optional query params (gender, ageRange, occupationCategory, priority, riskProfile) in URL."""
+    mock_client = AsyncMock()
+    mock_client.get = AsyncMock(
+        return_value=_make_response(
+            200,
+            {"success": True, "data": {"customerProducts": [], "total": 0}},
+        )
+    )
+    mock_client.__aenter__ = AsyncMock(return_value=mock_client)
+    mock_client.__aexit__ = AsyncMock(return_value=None)
+    mock_client_class.return_value = mock_client
+
+    runtime = _make_mock_runtime(
+        api_base_url="https://api.test.com",
+        api_key="key",
+        user_id="user-1",
+    )
+    await tools.get_customer_products.coroutine(
+        page=1,
+        limit=10,
+        gender="female",
+        occupation_category="Professionals",
+        risk_profile="Moderate",
+        runtime=runtime,
+    )
+    mock_client.get.assert_called_once()
+    url = mock_client.get.call_args[0][0]
+    assert "gender=" in url or "gender%3D" in url
+    assert "occupationCategory=" in url or "occupationCategory%3D" in url
+    assert "riskProfile=" in url or "riskProfile%3D" in url
+
+
+@patch("onboarding_agent.tools.httpx.AsyncClient")
 async def test_create_customer_mocked(mock_client_class) -> None:
     """Test create_customer sends POST to .../customers with correct body and returns response."""
     mock_client = AsyncMock()
@@ -298,6 +342,9 @@ async def test_create_customer_mocked(mock_client_class) -> None:
     assert call_kwargs["json"]["dob"] == "1998-01-12"
     assert call_kwargs["json"]["isProposerSameAsLifeInsured"] is True
     assert call_kwargs["json"]["kycAuthenticationCKYC"] == "Passport"
+    assert call_kwargs["json"]["status"] == "InProgress"
+    assert call_kwargs["json"]["currency"] == "VND"
+    assert call_kwargs["json"]["smokingStatus"] == "no"
     assert "/customers" in mock_client.post.call_args[0][0]
 
 
@@ -417,6 +464,128 @@ async def test_update_customer_product_with_plan_mocked(mock_client_class) -> No
 
 
 @patch("onboarding_agent.tools.httpx.AsyncClient")
+async def test_update_customer_step3_and_step5_mocked(mock_client_class) -> None:
+    """Test update_customer sends Step 3 (policyTerm, premium) and Step 5 (acceptedTermsAndConditions, eSignature) in PUT body."""
+    mock_client = AsyncMock()
+    mock_client.put = AsyncMock(
+        return_value=_make_response(
+            200,
+            {
+                "id": "cust-123",
+                "policyTerm": 30,
+                "premium": 1500000,
+                "acceptedTermsAndConditions": True,
+                "eSignature": "https://storage.example.com/sig.png",
+            },
+        )
+    )
+    mock_client.__aenter__ = AsyncMock(return_value=mock_client)
+    mock_client.__aexit__ = AsyncMock(return_value=None)
+    mock_client_class.return_value = mock_client
+
+    runtime = _make_mock_runtime(
+        api_base_url="https://api.test.com",
+        api_key="key",
+        user_id="user-1",
+        customer_id="cust-123",
+    )
+    result = await tools.update_customer.coroutine(
+        runtime=runtime,
+        policy_term=30,
+        premium_frequency="Annual",
+        premium=1500000,
+        sum_insured="RM 250,000",
+        accepted_terms_and_conditions=True,
+        e_signature="https://storage.example.com/sig.png",
+        e_signature_date="2025-02-03T10:00:00.000Z",
+    )
+    assert "cust-123" in result
+    call_args = mock_client.put.call_args
+    json_body = call_args[1]["json"]
+    assert json_body["policyTerm"] == 30
+    assert json_body["premiumFrequency"] == "Annual"
+    assert json_body["premium"] == 1500000
+    assert json_body["sumInsured"] == "RM 250,000"
+    assert json_body["acceptedTermsAndConditions"] is True
+    assert json_body["eSignature"] == "https://storage.example.com/sig.png"
+    assert json_body["eSignatureDate"] == "2025-02-03T10:00:00.000Z"
+
+
+@patch("onboarding_agent.tools.httpx.AsyncClient")
+async def test_send_to_underwriting_mocked(mock_client_class) -> None:
+    """Test send_to_underwriting POSTs to .../create-application with empty body."""
+    mock_client = AsyncMock()
+    mock_client.post = AsyncMock(
+        return_value=_make_response(200, {"message": "Undertaking record created successfully"})
+    )
+    mock_client.__aenter__ = AsyncMock(return_value=mock_client)
+    mock_client.__aexit__ = AsyncMock(return_value=None)
+    mock_client_class.return_value = mock_client
+
+    runtime = _make_mock_runtime(
+        api_base_url="https://api.test.com",
+        api_key="key",
+        user_id="user-1",
+        customer_id="cust-123",
+    )
+    result = await tools.send_to_underwriting.coroutine(runtime=runtime)
+    assert "underwriting" in result.lower() or "success" in result.lower()
+    mock_client.post.assert_called_once()
+    call_args = mock_client.post.call_args
+    assert "create-application" in call_args[0][0]
+    assert call_args[1]["json"] == {}
+
+
+@patch("onboarding_agent.tools.httpx.AsyncClient")
+async def test_proceed_to_payment_mocked(mock_client_class) -> None:
+    """Test proceed_to_payment PUTs customer with status PendingPayment."""
+    mock_client = AsyncMock()
+    mock_client.put = AsyncMock(
+        return_value=_make_response(200, {"id": "cust-123", "status": "PendingPayment"})
+    )
+    mock_client.__aenter__ = AsyncMock(return_value=mock_client)
+    mock_client.__aexit__ = AsyncMock(return_value=None)
+    mock_client_class.return_value = mock_client
+
+    runtime = _make_mock_runtime(
+        api_base_url="https://api.test.com",
+        api_key="key",
+        user_id="user-1",
+        customer_id="cust-123",
+    )
+    result = await tools.proceed_to_payment.coroutine(runtime=runtime)
+    assert "PendingPayment" in result or "payment" in result.lower()
+    mock_client.put.assert_called_once()
+    assert mock_client.put.call_args[1]["json"] == {"status": "PendingPayment"}
+
+
+@patch("onboarding_agent.tools.httpx.AsyncClient")
+async def test_complete_payment_mocked(mock_client_class) -> None:
+    """Test complete_payment PUTs customer with paymentCompleted, paymentDate, status Active."""
+    mock_client = AsyncMock()
+    mock_client.put = AsyncMock(
+        return_value=_make_response(200, {"id": "cust-123", "status": "Active"})
+    )
+    mock_client.__aenter__ = AsyncMock(return_value=mock_client)
+    mock_client.__aexit__ = AsyncMock(return_value=None)
+    mock_client_class.return_value = mock_client
+
+    runtime = _make_mock_runtime(
+        api_base_url="https://api.test.com",
+        api_key="key",
+        user_id="user-1",
+        customer_id="cust-123",
+    )
+    result = await tools.complete_payment.coroutine(runtime=runtime)
+    assert "Active" in result or "complete" in result.lower()
+    mock_client.put.assert_called_once()
+    json_body = mock_client.put.call_args[1]["json"]
+    assert json_body["paymentCompleted"] is True
+    assert json_body["status"] == "Active"
+    assert "paymentDate" in json_body
+
+
+@patch("onboarding_agent.tools.httpx.AsyncClient")
 async def test_upload_kyc_document_mocked(mock_client_class) -> None:
     """Test upload_kyc_document POSTs file then PUTs customer with kycIdProof and kycIdNumber."""
     import base64
@@ -507,6 +676,6 @@ async def test_process_attached_kyc_integration_mocked_http(mock_client_class) -
     assert "messages" in result
     assert len(result["messages"]) == 1
     last = result["messages"][0]
-    assert KYC_UPLOAD_SUCCESS_NOTE in str(getattr(last, "content", ""))
+    assert prompts.KYC_UPLOAD_SUCCESS_NOTE in str(getattr(last, "content", ""))
     mock_client.post.assert_called_once()
     mock_client.put.assert_called_once()

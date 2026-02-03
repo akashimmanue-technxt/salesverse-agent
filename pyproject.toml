@@ -18,6 +18,7 @@ dependencies = [
     "langgraph-sdk>=0.1.32",
     "httpx>=0.28.1",
     "langgraph-checkpoint-mongodb>=0.3.1",
+    "langgraph-cli[inmem]>=0.4.7",
 ]
 
 [project.optional-dependencies]

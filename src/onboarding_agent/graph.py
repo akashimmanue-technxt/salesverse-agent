@@ -21,9 +21,8 @@ Error-handling strategy (Thinking in LangGraph):
 """
 
 import logging
-import re
 from datetime import datetime
-from typing import Any, cast
+from typing import cast
 
 from langchain_core.messages import HumanMessage, RemoveMessage, SystemMessage
 from langchain_core.messages.utils import count_tokens_approximately
@@ -41,21 +40,18 @@ from onboarding_agent.state import State
 
 logger = logging.getLogger(__name__)
 
-# Note added to the last user message when an attached KYC image was uploaded by the graph.
-KYC_UPLOAD_SUCCESS_NOTE = "[The attached KYC image has been uploaded and the customer record updated.]"
-
-# Note when user attached image but no customer exists yet.
-KYC_UPLOAD_NEED_CUSTOMER_NOTE = "[The user attached a KYC image; create a customer first before we can upload it.]"
-
-# Note when upload failed so the model can ask the user to try again.
-KYC_UPLOAD_ERROR_NOTE = "[The attached KYC image could not be uploaded; please try again or provide the image in another format.]"
-
 ONBOARDING_TOOLS = [
     tools.get_customer,
     tools.get_customer_products,
     tools.create_customer,
     tools.update_customer,
     tools.upload_kyc_document,
+    tools.send_preview_email,
+    tools.upload_signature,
+    tools.send_to_underwriting,
+    tools.proceed_to_payment,
+    tools.send_payment_link_email,
+    tools.complete_payment,
     tools.generate_image,
 ]
 
@@ -69,6 +65,10 @@ def _build_user_info(runtime: Runtime[Context]) -> str:
         parts.append(f"Customer ID (from config): {customer_id}.")
         parts.append(
             "Customer already exists; you may use get_customer, update_customer, and other tools as needed."
+        )
+        parts.append(
+            "Complete Steps 1-6 in order: customer details -> needs -> plan/premium -> proposal form -> "
+            "(optional Send Preview) -> declaration (e-signature) -> confirmation (underwriting / payment / payment link)."
         )
         parts.append(
             "Before suggesting products, ensure passport/IC upload and occupation, "
@@ -134,7 +134,7 @@ def _last_message_has_image(state: State) -> bool:
     if role not in ("human", "user"):
         return False
     content = getattr(last, "content", None)
-    return _parse_image_from_message_content(content) is not None
+    return utils.parse_image_from_message_content(content) is not None
 
 
 def _get_context_from_config(config: RunnableConfig | None) -> Context | None:
@@ -165,107 +165,6 @@ def route_after_summarize(state: State, config: RunnableConfig | None = None) ->
     return "call_model"
 
 
-def _find_cutoff_index(messages: list, keep: int) -> int:
-    """Index at which to split: messages[:cutoff] summarized, messages[cutoff:] kept."""
-    if len(messages) <= keep:
-        return 0
-    return len(messages) - keep
-
-
-def _format_messages_for_summary(messages: list) -> str:
-    """Format message list as text for the summary prompt."""
-    lines = []
-    for m in messages:
-        role = getattr(m, "type", "message") or getattr(m, "role", "unknown")
-        content = getattr(m, "content", "") or ""
-        if isinstance(content, list):
-            content = " ".join(
-                str(block.get("text", block)) if isinstance(block, dict) else str(block)
-                for block in content
-            )
-        lines.append(f"[{role}]: {content}")
-    return "\n".join(lines)
-
-
-def _filename_from_mime(mime_type: str) -> str:
-    """Derive a filename from MIME type (e.g. image/jpeg -> passport.jpg)."""
-    if not mime_type:
-        return "passport.jpg"
-    m = mime_type.strip().lower()
-    if "png" in m:
-        return "passport.png"
-    if "webp" in m:
-        return "passport.webp"
-    if "gif" in m:
-        return "passport.gif"
-    return "passport.jpg"
-
-
-def _parse_image_from_message_content(content: Any) -> tuple[str, str] | None:
-    """Parse the first image from message content (list of parts). Return (base64_str, filename) or None.
-
-    Supports:
-    - OpenAI-style: {"type": "image_url", "image_url": {"url": "data:image/...;base64,..."}}
-    - Standard: {"type": "image", "base64": "...", "mime_type": "image/jpeg"}
-    - Standard: {"type": "image", "url": "data:image/...;base64,..."}
-    """
-    if not isinstance(content, list):
-        return None
-    for part in content:
-        if not isinstance(part, dict):
-            continue
-        part_type = part.get("type")
-        # image_url (OpenAI): url can be data:image/xxx;base64,<payload>
-        if part_type == "image_url":
-            image_url = part.get("image_url")
-            if isinstance(image_url, dict):
-                url = image_url.get("url") or ""
-            else:
-                url = str(image_url) if image_url else ""
-            if url.startswith("data:image/") and ";base64," in url:
-                match = re.match(r"data:image/([^;]+);base64,(.+)", url, re.DOTALL)
-                if match:
-                    mime_part = match.group(1).strip().lower()
-                    mime_type = f"image/{mime_part}" if not mime_part.startswith("image/") else mime_part
-                    base64_str = match.group(2).strip()
-                    if base64_str:
-                        return base64_str, _filename_from_mime(mime_type)
-        # Standard image block: base64 + mime_type, or url (data URL)
-        if part_type == "image":
-            base64_str = part.get("base64")
-            mime_type = part.get("mime_type") or "image/jpeg"
-            if base64_str:
-                return str(base64_str).strip(), _filename_from_mime(mime_type)
-            url = part.get("url") or ""
-            if url.startswith("data:image/") and ";base64," in url:
-                match = re.match(r"data:image/([^;]+);base64,(.+)", url, re.DOTALL)
-                if match:
-                    mime_part = match.group(1).strip().lower()
-                    mime_type = f"image/{mime_part}" if not mime_part.startswith("image/") else mime_part
-                    base64_str = match.group(2).strip()
-                    if base64_str:
-                        return base64_str, _filename_from_mime(mime_type)
-    return None
-
-
-def _text_from_content_parts(content: Any) -> str:
-    """Extract text from message content (list of parts). Non-text parts are skipped."""
-    if isinstance(content, str):
-        return content.strip()
-    if not isinstance(content, list):
-        return ""
-    parts = []
-    for block in content:
-        if isinstance(block, dict):
-            if block.get("type") == "text":
-                parts.append(block.get("text") or "")
-            elif "text" in block:
-                parts.append(block["text"])
-        else:
-            parts.append(str(block))
-    return " ".join(p for p in parts if p).strip()
-
-
 async def process_attached_kyc(state: State, runtime: Runtime[Context]) -> dict:
     """If the last user message contains an inline KYC image, upload it and replace the message with a text note."""
     messages = list(state["messages"])
@@ -276,16 +175,16 @@ async def process_attached_kyc(state: State, runtime: Runtime[Context]) -> dict:
     if role != "human" and role != "user":
         return {}
     content = getattr(last, "content", None)
-    parsed = _parse_image_from_message_content(content)
+    parsed = utils.parse_image_from_message_content(content)
     if not parsed:
         return {}
     base64_str, filename = parsed
     ctx = runtime.context
     customer_id = (ctx.customer_id or "").strip()
-    text_only = _text_from_content_parts(content)
+    text_only = utils.text_from_content_parts(content)
     if not customer_id:
-        note = f"\n\n{KYC_UPLOAD_NEED_CUSTOMER_NOTE}"
-        new_content = (text_only + note).strip() if text_only else KYC_UPLOAD_NEED_CUSTOMER_NOTE
+        note = f"\n\n{prompts.KYC_UPLOAD_NEED_CUSTOMER_NOTE}"
+        new_content = (text_only + note).strip() if text_only else prompts.KYC_UPLOAD_NEED_CUSTOMER_NOTE
         new_last = HumanMessage(content=new_content)
         return {"messages": [*messages[:-1], new_last]}
     api_base_url = (ctx.api_base_url or "").strip()
@@ -303,12 +202,12 @@ async def process_attached_kyc(state: State, runtime: Runtime[Context]) -> dict:
         kyc_id_number=None,
     )
     if result.startswith("Error:") or result.startswith("API error"):
-        note = f"\n\n{KYC_UPLOAD_ERROR_NOTE}"
-        new_content = (text_only + note).strip() if text_only else KYC_UPLOAD_ERROR_NOTE
+        note = f"\n\n{prompts.KYC_UPLOAD_ERROR_NOTE}"
+        new_content = (text_only + note).strip() if text_only else prompts.KYC_UPLOAD_ERROR_NOTE
         new_last = HumanMessage(content=new_content)
         return {"messages": [*messages[:-1], new_last]}
-    success_note = f"\n\n{KYC_UPLOAD_SUCCESS_NOTE}"
-    new_content = (text_only + success_note).strip() if text_only else KYC_UPLOAD_SUCCESS_NOTE
+    success_note = f"\n\n{prompts.KYC_UPLOAD_SUCCESS_NOTE}"
+    new_content = (text_only + success_note).strip() if text_only else prompts.KYC_UPLOAD_SUCCESS_NOTE
     new_last = HumanMessage(content=new_content)
     return {"messages": [*messages[:-1], new_last]}
 
@@ -320,12 +219,12 @@ async def summarize_if_needed(state: State, runtime: Runtime[Context]) -> dict:
         return {}
     messages = list(state["messages"])
     keep = max(1, ctx.summarization_keep_messages)
-    cutoff = _find_cutoff_index(messages, keep)
+    cutoff = utils.find_cutoff_index(messages, keep)
     if cutoff <= 0:
         return {}
     to_summarize = messages[:cutoff]
     preserved = messages[cutoff:]
-    text_to_summarize = _format_messages_for_summary(to_summarize)
+    text_to_summarize = utils.format_messages_for_summary(to_summarize)
     summary_prompt = prompts.SUMMARY_PROMPT.format(messages=text_to_summarize)
     model_name = ctx.summarization_model or ctx.model
     llm = utils.load_chat_model(model_name)
@@ -370,6 +269,17 @@ async def _build_store_context(runtime: Runtime[Context], query: str) -> str:
     return "\nPrior onboarding context (if relevant):\n" + "\n".join(lines)
 
 
+def _build_conversation_context(state: State) -> str:
+    """Build a short reminder to use conversation history when messages exist."""
+    if not state.get("messages"):
+        return ""
+    return (
+        "Reminder: Use any details the user has already provided in this conversation "
+        "(name, email, mobile, DOB, proposer same as life insured, KYC type) when calling "
+        "tools; do not ask for them again."
+    )
+
+
 async def call_model(state: State, runtime: Runtime[Context]) -> dict:
     """Invoke the LLM with onboarding tools."""
     ctx = runtime.context
@@ -381,8 +291,11 @@ async def call_model(state: State, runtime: Runtime[Context]) -> dict:
         last_content = getattr(state["messages"][-1], "content", "") or ""
         query = str(last_content) if last_content else ctx.user_id
         store_context = await _build_store_context(runtime, query)
+    conversation_context = _build_conversation_context(state)
     sys = system_prompt.format(
-        user_info=user_info + store_context, time=datetime.now().isoformat()
+        user_info=user_info + store_context,
+        conversation_context=conversation_context,
+        time=datetime.now().isoformat(),
     )
     messages = state["messages"]
     if ctx.max_messages and ctx.max_messages > 0 and len(messages) > ctx.max_messages:

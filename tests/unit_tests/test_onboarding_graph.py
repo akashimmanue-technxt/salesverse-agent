@@ -1,4 +1,4 @@
-"""Unit tests for onboarding graph helpers (_build_user_info, _tools_for_context, summarize_if_needed)."""
+"""Unit tests for onboarding graph helpers (_build_user_info, _build_conversation_context, _tools_for_context, summarize_if_needed)."""
 
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -8,14 +8,11 @@ from langchain_core.messages import AIMessage, HumanMessage
 
 from onboarding_agent.context import Context
 from onboarding_agent.graph import (
-    KYC_UPLOAD_ERROR_NOTE,
-    KYC_UPLOAD_NEED_CUSTOMER_NOTE,
-    KYC_UPLOAD_SUCCESS_NOTE,
     ONBOARDING_TOOLS,
+    _build_conversation_context,
     _build_user_info,
     _get_context_from_config,
     _last_message_has_image,
-    _parse_image_from_message_content,
     _should_summarize,
     _tools_for_context,
     process_attached_kyc,
@@ -23,8 +20,9 @@ from onboarding_agent.graph import (
     route_after_summarize,
     summarize_if_needed,
 )
+from onboarding_agent import prompts, tools
 from onboarding_agent.state import State
-from onboarding_agent import tools
+from onboarding_agent import utils
 
 pytestmark = pytest.mark.anyio
 
@@ -37,7 +35,7 @@ class _MockRuntime:
 
 
 def test_build_user_info_with_customer_id() -> None:
-    """With customer_id set (config), prompt includes customer ID and flow reminder."""
+    """With customer_id set (config), prompt includes customer ID and Steps 1-6 flow reminder."""
     ctx = Context(user_id="u1", customer_id="cust-123")
     runtime = _MockRuntime(ctx)
     text = _build_user_info(runtime)
@@ -46,6 +44,7 @@ def test_build_user_info_with_customer_id() -> None:
     assert "Customer already exists" in text
     assert "get_customer" in text
     assert "update_customer" in text
+    assert "Steps 1-6" in text or "Steps 1" in text
     assert "Before suggesting products" in text
     assert "passport/IC upload" in text
     assert "occupation" in text
@@ -65,6 +64,22 @@ def test_build_user_info_without_customer_id() -> None:
     assert "Do not attempt file upload" in text
 
 
+def test_build_conversation_context_empty_when_no_messages() -> None:
+    """When state has no messages, conversation_context is empty."""
+    state: State = {"messages": []}
+    assert _build_conversation_context(state) == ""
+
+
+def test_build_conversation_context_reminder_when_messages_exist() -> None:
+    """When state has messages, conversation_context is the do-not-re-ask reminder."""
+    state: State = {"messages": [HumanMessage(content="Hi")]}
+    text = _build_conversation_context(state)
+    assert "Reminder" in text
+    assert "already provided" in text
+    assert "do not ask for them again" in text
+    assert "name" in text and "email" in text and "mobile" in text
+
+
 def test_tools_for_context_with_customer_id_returns_all_tools() -> None:
     """With customer_id set, all onboarding tools except create_customer are allowed (when enabled_tools not set)."""
     ctx = Context(user_id="u1", customer_id="cust-123")
@@ -75,6 +90,12 @@ def test_tools_for_context_with_customer_id_returns_all_tools() -> None:
     assert tools.create_customer not in result
     assert tools.update_customer in result
     assert tools.upload_kyc_document in result
+    assert tools.send_preview_email in result
+    assert tools.upload_signature in result
+    assert tools.send_to_underwriting in result
+    assert tools.proceed_to_payment in result
+    assert tools.send_payment_link_email in result
+    assert tools.complete_payment in result
     assert len(result) == len(ONBOARDING_TOOLS) - 1
 
 
@@ -419,6 +440,44 @@ async def test_generate_image_returns_base64_message_when_b64_response() -> None
 
 
 @patch("onboarding_agent.tools.httpx.AsyncClient")
+async def test_create_customer_includes_step1_defaults(mock_client_class) -> None:
+    """Test create_customer sends Step 1 default fields (status, currency, smokingStatus, health defaults) in POST body."""
+    mock_resp = MagicMock()
+    mock_resp.raise_for_status = MagicMock()
+    mock_resp.json.return_value = {"id": "new-1", "fullName": "Test User"}
+    mock_client = AsyncMock()
+    mock_client.post = AsyncMock(return_value=mock_resp)
+    mock_client.__aenter__ = AsyncMock(return_value=mock_client)
+    mock_client.__aexit__ = AsyncMock(return_value=None)
+    mock_client_class.return_value = mock_client
+
+    runtime = _MockRuntime(
+        Context(
+            user_id="u1",
+            api_base_url="https://api.test.com",
+            api_key="key",
+        )
+    )
+    await tools.create_customer.coroutine(
+        full_name="Test User",
+        email_id="test@example.com",
+        mobile_number="+60123456789",
+        dob="1990-01-15",
+        is_proposer_same_as_life_insured=True,
+        kyc_authentication_ckyc="IC",
+        runtime=runtime,
+    )
+    mock_client.post.assert_called_once()
+    body = mock_client.post.call_args[1]["json"]
+    assert body["status"] == "InProgress"
+    assert body["currency"] == "VND"
+    assert body["smokingStatus"] == "no"
+    assert body["diagnosed_conditions_diabetes"] == "no"
+    assert body["paymentCompleted"] is False
+    assert body["paymentLinkEmailSent"] is False
+
+
+@patch("onboarding_agent.tools.httpx.AsyncClient")
 async def test_update_customer_mocked(mock_client_class) -> None:
     """Test update_customer sends PUT to .../customers/{id} with correct body."""
     mock_resp = MagicMock()
@@ -632,14 +691,14 @@ async def test_upload_kyc_document_mocked_no_kyc_id_number(mock_client_class) ->
 
 
 def test_parse_image_from_message_content_no_image_returns_none() -> None:
-    """_parse_image_from_message_content returns None when content has no image part."""
-    assert _parse_image_from_message_content("plain text") is None
-    assert _parse_image_from_message_content([{"type": "text", "text": "hello"}]) is None
-    assert _parse_image_from_message_content([]) is None
+    """parse_image_from_message_content returns None when content has no image part."""
+    assert utils.parse_image_from_message_content("plain text") is None
+    assert utils.parse_image_from_message_content([{"type": "text", "text": "hello"}]) is None
+    assert utils.parse_image_from_message_content([]) is None
 
 
 def test_parse_image_from_message_content_image_url_data_returns_base64_and_filename() -> None:
-    """_parse_image_from_message_content extracts base64 and filename from image_url data URL."""
+    """parse_image_from_message_content extracts base64 and filename from image_url data URL."""
     import base64
 
     payload = base64.b64encode(b"fake image bytes").decode("ascii")
@@ -647,7 +706,7 @@ def test_parse_image_from_message_content_image_url_data_returns_base64_and_file
         {"type": "text", "text": "here is my passport"},
         {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{payload}"}},
     ]
-    result = _parse_image_from_message_content(content)
+    result = utils.parse_image_from_message_content(content)
     assert result is not None
     b64, filename = result
     assert b64 == payload
@@ -655,12 +714,12 @@ def test_parse_image_from_message_content_image_url_data_returns_base64_and_file
 
 
 def test_parse_image_from_message_content_image_base64_returns_base64_and_filename() -> None:
-    """_parse_image_from_message_content extracts from standard image block with base64."""
+    """parse_image_from_message_content extracts from standard image block with base64."""
     content = [
         {"type": "text", "text": "passport"},
         {"type": "image", "base64": "YWJjZGVm", "mime_type": "image/png"},
     ]
-    result = _parse_image_from_message_content(content)
+    result = utils.parse_image_from_message_content(content)
     assert result is not None
     b64, filename = result
     assert b64 == "YWJjZGVm"
@@ -690,7 +749,7 @@ async def test_process_attached_kyc_image_no_customer_id_adds_note() -> None:
     assert "messages" in result
     assert len(result["messages"]) == 1
     last = result["messages"][0]
-    assert getattr(last, "content", "") and KYC_UPLOAD_NEED_CUSTOMER_NOTE in str(last.content)
+    assert getattr(last, "content", "") and prompts.KYC_UPLOAD_NEED_CUSTOMER_NOTE in str(last.content)
 
 
 @patch("onboarding_agent.graph.tools.upload_kyc_file", new_callable=AsyncMock)
@@ -719,7 +778,7 @@ async def test_process_attached_kyc_image_with_customer_id_uploads_and_replaces(
     assert "messages" in result
     assert len(result["messages"]) == 1
     last = result["messages"][0]
-    assert KYC_UPLOAD_SUCCESS_NOTE in str(getattr(last, "content", ""))
+    assert prompts.KYC_UPLOAD_SUCCESS_NOTE in str(getattr(last, "content", ""))
     mock_upload.assert_called_once()
     args = mock_upload.call_args[0]
     assert len(args) >= 6
@@ -749,17 +808,29 @@ async def test_process_attached_kyc_upload_error_adds_error_note(mock_upload: As
     result = await process_attached_kyc(state, runtime)
     assert "messages" in result
     last = result["messages"][0]
-    assert KYC_UPLOAD_ERROR_NOTE in str(getattr(last, "content", ""))
+    assert prompts.KYC_UPLOAD_ERROR_NOTE in str(getattr(last, "content", ""))
 
 
-def test_system_prompt_phase_guidance_no_step_numbers() -> None:
-    """System prompt has order, onboarding flow rules, and does not say 'Step X of 6'."""
-    from onboarding_agent import prompts
-
-    assert "Order" in prompts.SYSTEM_PROMPT
-    assert "Create a customer first" in prompts.SYSTEM_PROMPT
-    assert "Onboarding flow" in prompts.SYSTEM_PROMPT
-    assert "Phase 2" in prompts.SYSTEM_PROMPT
-    assert "get_customer to check" in prompts.SYSTEM_PROMPT
+def test_system_prompt_structure_and_placeholders() -> None:
+    """System prompt has critical rules, steps 1-6, and required placeholders including conversation_context."""
+    assert "Critical rules" in prompts.SYSTEM_PROMPT
+    assert "create_customer" in prompts.SYSTEM_PROMPT
+    assert "ask again" in prompts.SYSTEM_PROMPT or "already provided" in prompts.SYSTEM_PROMPT
+    assert "Steps 1" in prompts.SYSTEM_PROMPT or "Steps 1–6" in prompts.SYSTEM_PROMPT
+    assert "{user_info}" in prompts.SYSTEM_PROMPT
+    assert "{time}" in prompts.SYSTEM_PROMPT
+    assert "{conversation_context}" in prompts.SYSTEM_PROMPT
     assert "Step 1 of 6" not in prompts.SYSTEM_PROMPT
     assert "Step 2 of 6" not in prompts.SYSTEM_PROMPT
+
+
+def test_default_system_prompt_formats_with_conversation_context() -> None:
+    """Default system prompt formats with user_info, conversation_context, and time."""
+    filled = prompts.SYSTEM_PROMPT.format(
+        user_info="Current user ID: u1. No customer linked.",
+        conversation_context="Reminder: Use details already provided.",
+        time="2025-01-01T00:00:00",
+    )
+    assert "Current user ID: u1" in filled
+    assert "Reminder: Use details already provided" in filled
+    assert "2025-01-01T00:00:00" in filled
