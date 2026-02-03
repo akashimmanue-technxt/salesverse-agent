@@ -4,8 +4,16 @@ import pytest
 import httpx
 from langgraph.checkpoint.memory import InMemorySaver
 
+from langchain_core.messages import HumanMessage
+
 from onboarding_agent.context import Context
-from onboarding_agent.graph import ONBOARDING_TOOLS, builder
+from onboarding_agent.graph import (
+    KYC_UPLOAD_SUCCESS_NOTE,
+    ONBOARDING_TOOLS,
+    builder,
+    process_attached_kyc,
+)
+from onboarding_agent.state import State
 from onboarding_agent import tools
 
 pytestmark = pytest.mark.anyio
@@ -54,7 +62,7 @@ async def test_onboarding_graph_invokes_without_error() -> None:
     reason="OPENAI_API_KEY not set; graph invoke requires LLM",
 )
 async def test_onboarding_graph_invokes_without_customer_id() -> None:
-    """Invoke with no customer_id; graph completes and only create_customer/get_customer_products are bound."""
+    """Invoke with no customer_id; graph completes with create_customer, get_customer_products, and generate_image bound."""
     graph_with_checkpointer = builder.compile(checkpointer=InMemorySaver())
     context = Context(
         user_id="test-user",
@@ -448,7 +456,7 @@ async def test_upload_kyc_document_mocked(mock_client_class) -> None:
     assert "uploaded" in result.lower() and "customer" in result.lower()
     mock_client.post.assert_called_once()
     post_call = mock_client.post.call_args
-    assert "/api/file-upload/single/file" in post_call[0][0]
+    assert "file-upload/single/file" in post_call[0][0]
     assert post_call[1]["files"]["file"][0] == "pass.jpg"
     assert post_call[1]["data"] == {"folder": "customer-onboarding", "fileType": "image"}
     mock_client.put.assert_called_once()
@@ -457,3 +465,48 @@ async def test_upload_kyc_document_mocked(mock_client_class) -> None:
     json_body = put_call[1]["json"]
     assert json_body["kycIdProof"] == "https://s3.example.com/customer-onboarding/doc.jpg"
     assert json_body["kycIdNumber"] == "A12345678"
+
+
+@patch("onboarding_agent.tools.httpx.AsyncClient")
+async def test_process_attached_kyc_integration_mocked_http(mock_client_class) -> None:
+    """Invoke process_attached_kyc with user message containing image_url data URL; mocked HTTP; assert success note."""
+    import base64
+
+    payload = base64.b64encode(b"fake passport image").decode("ascii")
+    upload_resp = _make_response(
+        200,
+        {
+            "success": True,
+            "data": {
+                "fileUrl": "https://s3.example.com/customer-onboarding/passport.jpg",
+                "fileId": "uuid-kyc",
+            },
+        },
+    )
+    put_resp = _make_response(200, {"id": "cust-123"})
+
+    mock_client = AsyncMock()
+    mock_client.post = AsyncMock(return_value=upload_resp)
+    mock_client.put = AsyncMock(return_value=put_resp)
+    mock_client.__aenter__ = AsyncMock(return_value=mock_client)
+    mock_client.__aexit__ = AsyncMock(return_value=None)
+    mock_client_class.return_value = mock_client
+
+    content = [
+        {"type": "text", "text": "here is my passport"},
+        {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{payload}"}},
+    ]
+    state = State(messages=[HumanMessage(content=content)])
+    runtime = _make_mock_runtime(
+        api_base_url="https://api.test.com",
+        api_key="key",
+        user_id="user-1",
+        customer_id="cust-123",
+    )
+    result = await process_attached_kyc(state, runtime)
+    assert "messages" in result
+    assert len(result["messages"]) == 1
+    last = result["messages"][0]
+    assert KYC_UPLOAD_SUCCESS_NOTE in str(getattr(last, "content", ""))
+    mock_client.post.assert_called_once()
+    mock_client.put.assert_called_once()

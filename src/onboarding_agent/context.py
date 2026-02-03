@@ -25,10 +25,10 @@ class Context:
 
     system_prompt: str = prompts.SYSTEM_PROMPT
 
-    api_base_url: str = ""
+    api_base_url: str = "https://salesverse-dev-api.inxtuniverse.com/api"
     """Base URL for the backend API (e.g. https://api.example.com). Set via API_BASE_URL env."""
 
-    api_key: str = ""
+    api_key: str = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpZCI6IjY4NTQxMzAzNjc0ZDRhYzEwNGM0OTA1MiIsImVtYWlsIjoic2Fpa3Jpc2huYS5wQGlvcnRhdGVjaG54dC5jb20iLCJyb2xlIjoidXNlciIsImNoYW5uZWxJZCI6IjY4NTNmZDE1Njc0ZDRhYzEwNGM0OGMzOCIsInJvbGVJZCI6IjY4NTQwYjFkZDRlOTZlODQ1ZWQzZTgyNCIsInJvbGVOYW1lIjoiQk0iLCJwcm9qZWN0SWQiOiI2ODUzZmNhYTY3NGQ0YWMxMDRjNDhjMjkiLCJpYXQiOjE3Njk1MTU2NjIsImV4cCI6MTc2OTUxOTI2Mn0.ivmfYt8PA4hi7iv4hQDH0CxBis5DKqNUvKPcQblHwMQ"
     """Optional API key for auth. Set via API_KEY env."""
 
     customer_id: str = ""
@@ -49,7 +49,7 @@ class Context:
     summarization_keep_messages: int = 20
     """Number of recent messages to keep after summarization. Set via SUMMARIZATION_KEEP_MESSAGES env."""
 
-    summarization_model: str | None = None
+    summarization_model: str | None = "openai/gpt-4o-mini"
     """Model for the summarizer LLM call; if None, use the main model. Set via SUMMARIZATION_MODEL env."""
 
     def __post_init__(self):

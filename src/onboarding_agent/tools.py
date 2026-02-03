@@ -335,43 +335,27 @@ def _upload_headers(api_key: str, user_id: str) -> dict[str, str]:
     return headers
 
 
-@tool
-async def upload_kyc_document(
+async def upload_kyc_file(
+    api_base_url: str,
+    api_key: str,
+    user_id: str,
+    customer_id: str,
     file_content_base64: str,
     filename: str,
     kyc_id_number: str | None = None,
-    *,
-    runtime: ToolRuntime[Context],
 ) -> str:
-    """Upload a KYC document (Passport or IC image) and update the customer with the document URL and optional ID number.
+    """Upload a KYC file to the backend and update the customer with the document URL.
 
-    Use only after a customer has been created (create_customer). Use when the user provides or uploads a Passport or IC image. Uploads the file to the backend,
-    then updates the current customer with kycIdProof (file URL) and optionally kycIdNumber.
-    The customer ID comes from config; do not ask the user for it.
-
-    Args:
-        file_content_base64: Base64-encoded file content (e.g. from a chat attachment).
-        filename: Original filename (e.g. pass.jpg) for multipart and MIME type.
-        kyc_id_number: Optional IC or passport number to save with the customer.
+    Shared by the upload_kyc_document tool and the process_attached_kyc graph node.
+    Returns a success message string or an error message starting with "Error:".
     """
-    ctx = runtime.context
-    api_base_url = ctx.api_base_url
-    api_key = ctx.api_key
-    user_id = ctx.user_id
-    customer_id = (ctx.customer_id or "").strip()
-    if not api_base_url:
-        return "Error: API base URL is not configured. Set API_BASE_URL."
-    if not api_key:
-        return "Error: API key is not configured. Set API_KEY."
-    if not customer_id:
-        return "Error: Customer ID is not configured. Set CUSTOMER_ID to upload a KYC document."
     filename = (filename or "document.jpg").strip()
     try:
         content_bytes = base64.b64decode(file_content_base64, validate=True)
     except Exception as e:
         return f"Error: invalid base64 file content: {e!s}"
     mime_type = _mime_type_from_filename(filename)
-    upload_url = f"{api_base_url.rstrip('/')}/api/file-upload/single/file"
+    upload_url = f"{api_base_url.rstrip('/')}/file-upload/single/file"
     upload_headers = _upload_headers(api_key, user_id)
     try:
         async with httpx.AsyncClient() as client:
@@ -413,6 +397,47 @@ async def upload_kyc_document(
     if body.get("kycIdNumber"):
         msg += f" IC/passport number saved: {body['kycIdNumber']}."
     return msg
+
+
+@tool
+async def upload_kyc_document(
+    file_content_base64: str,
+    filename: str,
+    kyc_id_number: str | None = None,
+    *,
+    runtime: ToolRuntime[Context],
+) -> str:
+    """Upload a KYC document (Passport or IC image) and update the customer with the document URL and optional ID number.
+
+    Use only after a customer has been created (create_customer). Use when the user provides or uploads a Passport or IC image. Uploads the file to the backend,
+    then updates the current customer with kycIdProof (file URL) and optionally kycIdNumber.
+    The customer ID comes from config; do not ask the user for it.
+
+    Args:
+        file_content_base64: Base64-encoded file content (e.g. from a chat attachment).
+        filename: Original filename (e.g. pass.jpg) for multipart and MIME type.
+        kyc_id_number: Optional IC or passport number to save with the customer.
+    """
+    ctx = runtime.context
+    api_base_url = (ctx.api_base_url or "").strip()
+    api_key = ctx.api_key or ""
+    user_id = ctx.user_id or ""
+    customer_id = (ctx.customer_id or "").strip()
+    if not api_base_url:
+        return "Error: API base URL is not configured. Set API_BASE_URL."
+    if not api_key:
+        return "Error: API key is not configured. Set API_KEY."
+    if not customer_id:
+        return "Error: Customer ID is not configured. Set CUSTOMER_ID to upload a KYC document."
+    return await upload_kyc_file(
+        api_base_url,
+        api_key,
+        user_id,
+        customer_id,
+        file_content_base64,
+        filename,
+        kyc_id_number,
+    )
 
 
 def _is_gpt_image_model(model: str) -> bool:

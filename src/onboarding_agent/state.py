@@ -2,19 +2,11 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-
-from langchain_core.messages import AnyMessage
-from langgraph.graph import add_messages
-from typing_extensions import Annotated
+from langgraph.graph import MessagesState
 
 
-@dataclass(kw_only=True)
-class State:
-    """Main graph state."""
-
-    messages: Annotated[list[AnyMessage], add_messages]
-    """The messages in the conversation."""
+class State(MessagesState):
+    """Main graph state (messages only). Subclasses MessagesState for add_messages reducer."""
 
 
 __all__ = [

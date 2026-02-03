@@ -4,14 +4,23 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from langchain_core.messages import HumanMessage
+from langchain_core.messages import AIMessage, HumanMessage
 
 from onboarding_agent.context import Context
 from onboarding_agent.graph import (
+    KYC_UPLOAD_ERROR_NOTE,
+    KYC_UPLOAD_NEED_CUSTOMER_NOTE,
+    KYC_UPLOAD_SUCCESS_NOTE,
     ONBOARDING_TOOLS,
     _build_user_info,
+    _get_context_from_config,
+    _last_message_has_image,
+    _parse_image_from_message_content,
     _should_summarize,
     _tools_for_context,
+    process_attached_kyc,
+    route_after_start,
+    route_after_summarize,
     summarize_if_needed,
 )
 from onboarding_agent.state import State
@@ -57,20 +66,20 @@ def test_build_user_info_without_customer_id() -> None:
 
 
 def test_tools_for_context_with_customer_id_returns_all_tools() -> None:
-    """With customer_id set, all onboarding tools are allowed (when enabled_tools not set)."""
+    """With customer_id set, all onboarding tools except create_customer are allowed (when enabled_tools not set)."""
     ctx = Context(user_id="u1", customer_id="cust-123")
     runtime = _MockRuntime(ctx)
     result = _tools_for_context(runtime)
     assert tools.get_customer in result
     assert tools.get_customer_products in result
-    assert tools.create_customer in result
+    assert tools.create_customer not in result
     assert tools.update_customer in result
     assert tools.upload_kyc_document in result
-    assert len(result) == len(ONBOARDING_TOOLS)
+    assert len(result) == len(ONBOARDING_TOOLS) - 1
 
 
 def test_tools_for_context_without_customer_id_excludes_get_customer() -> None:
-    """Without customer_id, get_customer and update_customer are not in the bound tools."""
+    """Without customer_id, get_customer and update_customer are not in the bound tools; generate_image is allowed."""
     ctx = Context(user_id="u1", customer_id="")
     runtime = _MockRuntime(ctx)
     result = _tools_for_context(runtime)
@@ -78,7 +87,8 @@ def test_tools_for_context_without_customer_id_excludes_get_customer() -> None:
     assert tools.update_customer not in result
     assert tools.get_customer_products in result
     assert tools.create_customer in result
-    assert len(result) == 2
+    assert tools.generate_image in result
+    assert len(result) == 3
 
 
 def test_tools_for_context_without_customer_id_and_enabled_tools() -> None:
@@ -97,7 +107,7 @@ def test_tools_for_context_without_customer_id_and_enabled_tools() -> None:
 
 
 def test_tools_for_context_with_customer_id_and_enabled_tools() -> None:
-    """When customer_id is set, enabled_tools filters the full tool list."""
+    """When customer_id is set, enabled_tools filters the allowed list (create_customer excluded when customer exists)."""
     ctx = Context(
         user_id="u1",
         customer_id="cust-123",
@@ -106,9 +116,9 @@ def test_tools_for_context_with_customer_id_and_enabled_tools() -> None:
     runtime = _MockRuntime(ctx)
     result = _tools_for_context(runtime)
     assert tools.get_customer in result
-    assert tools.create_customer in result
+    assert tools.create_customer not in result
     assert tools.get_customer_products not in result
-    assert len(result) == 2
+    assert len(result) == 1
 
 
 # --- summarize_if_needed ---
@@ -133,6 +143,116 @@ def test_should_summarize_above_message_trigger_returns_true() -> None:
     ctx = Context(user_id="u1", summarization_trigger_messages=5)
     state = State(messages=[HumanMessage(content="Hi")] * 6)
     assert _should_summarize(state, ctx) is True
+
+
+# --- _last_message_has_image ---
+
+
+def test_last_message_has_image_empty_messages_returns_false() -> None:
+    """When there are no messages, _last_message_has_image returns False."""
+    state = State(messages=[])
+    assert _last_message_has_image(state) is False
+
+
+def test_last_message_has_image_no_image_returns_false() -> None:
+    """When last message is human but has no image content, _last_message_has_image returns False."""
+    state = State(messages=[HumanMessage(content="Hello, no image here.")])
+    assert _last_message_has_image(state) is False
+
+
+def test_last_message_has_image_with_image_returns_true() -> None:
+    """When last message is human and contains image_url, _last_message_has_image returns True."""
+    content = [
+        {"type": "text", "text": "My passport"},
+        {
+            "type": "image_url",
+            "image_url": {"url": "data:image/jpeg;base64,/9j/4AAQ"},
+        },
+    ]
+    state = State(messages=[HumanMessage(content=content)])
+    assert _last_message_has_image(state) is True
+
+
+def test_last_message_has_image_non_human_returns_false() -> None:
+    """When last message is not human (e.g. AI), _last_message_has_image returns False."""
+    state = State(messages=[AIMessage(content="")])
+    assert _last_message_has_image(state) is False
+
+
+# --- _get_context_from_config ---
+
+
+def test_get_context_from_config_none_returns_none() -> None:
+    """When config is None, _get_context_from_config returns None."""
+    assert _get_context_from_config(None) is None
+
+
+def test_get_context_from_config_runtime_returns_context() -> None:
+    """When config has .context (Runtime), _get_context_from_config returns it."""
+    ctx = Context(user_id="u1", customer_id="c1")
+    runtime = _MockRuntime(ctx)
+    assert _get_context_from_config(runtime) is ctx
+
+
+def test_get_context_from_config_dict_with_context() -> None:
+    """When config is dict with 'context' key, _get_context_from_config returns it."""
+    ctx = Context(user_id="u1")
+    assert _get_context_from_config({"context": ctx}) is ctx
+
+
+# --- route_after_start ---
+
+
+def test_route_after_start_returns_summarize_when_trigger_met() -> None:
+    """When summarization trigger is met and context has trigger set, route to summarize_if_needed."""
+    ctx = Context(user_id="u1", summarization_trigger_messages=5)
+    state = State(messages=[HumanMessage(content="Hi")] * 6)
+    assert route_after_start(state, _MockRuntime(ctx)) == "summarize_if_needed"
+
+
+def test_route_after_start_returns_process_attached_kyc_when_image() -> None:
+    """When last message has image and no summarization trigger, route to process_attached_kyc."""
+    ctx = Context(user_id="u1", summarization_trigger_messages=None)
+    content = [{"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,abc"}}]
+    state = State(messages=[HumanMessage(content=content)])
+    assert route_after_start(state, _MockRuntime(ctx)) == "process_attached_kyc"
+
+
+def test_route_after_start_returns_call_model_otherwise() -> None:
+    """When no summarization and no image, route to call_model."""
+    ctx = Context(user_id="u1", summarization_trigger_messages=None)
+    state = State(messages=[HumanMessage(content="Just text")])
+    assert route_after_start(state, _MockRuntime(ctx)) == "call_model"
+
+
+def test_route_after_start_without_config_defaults_to_call_model_when_no_image() -> None:
+    """When config is None and no image, route to call_model (safe default)."""
+    state = State(messages=[HumanMessage(content="Hi")])
+    assert route_after_start(state, None) == "call_model"
+
+
+def test_route_after_start_summarize_takes_precedence_over_image() -> None:
+    """When both summarization trigger and image are present, route to summarize_if_needed first."""
+    ctx = Context(user_id="u1", summarization_trigger_messages=2)
+    content = [{"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,abc"}}]
+    state = State(messages=[HumanMessage(content=content), HumanMessage(content=content)])
+    assert route_after_start(state, _MockRuntime(ctx)) == "summarize_if_needed"
+
+
+# --- route_after_summarize ---
+
+
+def test_route_after_summarize_returns_process_attached_kyc_when_image() -> None:
+    """When last message has image, route to process_attached_kyc."""
+    content = [{"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,abc"}}]
+    state = State(messages=[HumanMessage(content=content)])
+    assert route_after_summarize(state, None) == "process_attached_kyc"
+
+
+def test_route_after_summarize_returns_call_model_when_no_image() -> None:
+    """When last message has no image, route to call_model."""
+    state = State(messages=[HumanMessage(content="Text only")])
+    assert route_after_summarize(state, None) == "call_model"
 
 
 @pytest.mark.anyio
@@ -458,7 +578,7 @@ async def test_upload_kyc_document_mocked(mock_client_class) -> None:
     assert "uploaded" in result.lower() and "customer" in result.lower()
     mock_client.post.assert_called_once()
     post_call = mock_client.post.call_args
-    assert "/api/file-upload/single/file" in post_call[0][0]
+    assert "file-upload/single/file" in post_call[0][0]
     assert post_call[1]["files"]["file"][0] == "pass.jpg"
     assert post_call[1]["data"] == {"folder": "customer-onboarding", "fileType": "image"}
     mock_client.put.assert_called_once()
@@ -509,6 +629,127 @@ async def test_upload_kyc_document_mocked_no_kyc_id_number(mock_client_class) ->
     json_body = put_call[1]["json"]
     assert json_body["kycIdProof"] == "https://s3.example.com/doc.jpg"
     assert "kycIdNumber" not in json_body
+
+
+def test_parse_image_from_message_content_no_image_returns_none() -> None:
+    """_parse_image_from_message_content returns None when content has no image part."""
+    assert _parse_image_from_message_content("plain text") is None
+    assert _parse_image_from_message_content([{"type": "text", "text": "hello"}]) is None
+    assert _parse_image_from_message_content([]) is None
+
+
+def test_parse_image_from_message_content_image_url_data_returns_base64_and_filename() -> None:
+    """_parse_image_from_message_content extracts base64 and filename from image_url data URL."""
+    import base64
+
+    payload = base64.b64encode(b"fake image bytes").decode("ascii")
+    content = [
+        {"type": "text", "text": "here is my passport"},
+        {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{payload}"}},
+    ]
+    result = _parse_image_from_message_content(content)
+    assert result is not None
+    b64, filename = result
+    assert b64 == payload
+    assert filename == "passport.jpg"
+
+
+def test_parse_image_from_message_content_image_base64_returns_base64_and_filename() -> None:
+    """_parse_image_from_message_content extracts from standard image block with base64."""
+    content = [
+        {"type": "text", "text": "passport"},
+        {"type": "image", "base64": "YWJjZGVm", "mime_type": "image/png"},
+    ]
+    result = _parse_image_from_message_content(content)
+    assert result is not None
+    b64, filename = result
+    assert b64 == "YWJjZGVm"
+    assert filename == "passport.png"
+
+
+async def test_process_attached_kyc_no_image_content_returns_empty() -> None:
+    """process_attached_kyc returns empty dict when last message has no image content."""
+    state = State(messages=[HumanMessage(content="hello")])
+    runtime = _MockRuntime(Context(user_id="u1", customer_id="cust-123"))
+    result = await process_attached_kyc(state, runtime)
+    assert result == {}
+
+
+async def test_process_attached_kyc_image_no_customer_id_adds_note() -> None:
+    """process_attached_kyc adds need-customer note when image present but no customer_id."""
+    import base64
+
+    payload = base64.b64encode(b"fake").decode("ascii")
+    content = [
+        {"type": "text", "text": "here is my passport"},
+        {"type": "image", "base64": payload, "mime_type": "image/jpeg"},
+    ]
+    state = State(messages=[HumanMessage(content=content)])
+    runtime = _MockRuntime(Context(user_id="u1", customer_id=""))
+    result = await process_attached_kyc(state, runtime)
+    assert "messages" in result
+    assert len(result["messages"]) == 1
+    last = result["messages"][0]
+    assert getattr(last, "content", "") and KYC_UPLOAD_NEED_CUSTOMER_NOTE in str(last.content)
+
+
+@patch("onboarding_agent.graph.tools.upload_kyc_file", new_callable=AsyncMock)
+async def test_process_attached_kyc_image_with_customer_id_uploads_and_replaces(
+    mock_upload: AsyncMock,
+) -> None:
+    """process_attached_kyc calls upload and replaces last message with success note when customer_id set."""
+    import base64
+
+    mock_upload.return_value = "KYC document uploaded and customer updated with document URL."
+    payload = base64.b64encode(b"fake image").decode("ascii")
+    content = [
+        {"type": "text", "text": "pls find the passport"},
+        {"type": "image", "base64": payload, "mime_type": "image/jpeg"},
+    ]
+    state = State(messages=[HumanMessage(content=content)])
+    runtime = _MockRuntime(
+        Context(
+            user_id="u1",
+            customer_id="cust-123",
+            api_base_url="https://api.test.com",
+            api_key="key",
+        )
+    )
+    result = await process_attached_kyc(state, runtime)
+    assert "messages" in result
+    assert len(result["messages"]) == 1
+    last = result["messages"][0]
+    assert KYC_UPLOAD_SUCCESS_NOTE in str(getattr(last, "content", ""))
+    mock_upload.assert_called_once()
+    args = mock_upload.call_args[0]
+    assert len(args) >= 6
+    assert args[4] == payload
+    assert args[5] == "passport.jpg"
+
+
+@patch("onboarding_agent.graph.tools.upload_kyc_file", new_callable=AsyncMock)
+async def test_process_attached_kyc_upload_error_adds_error_note(mock_upload: AsyncMock) -> None:
+    """process_attached_kyc adds error note when upload_kyc_file returns an error."""
+    import base64
+
+    mock_upload.return_value = "Error: API base URL is not configured."
+    content = [
+        {"type": "text", "text": "attached"},
+        {"type": "image", "base64": base64.b64encode(b"x").decode("ascii"), "mime_type": "image/jpeg"},
+    ]
+    state = State(messages=[HumanMessage(content=content)])
+    runtime = _MockRuntime(
+        Context(
+            user_id="u1",
+            customer_id="cust-123",
+            api_base_url="https://api.test.com",
+            api_key="key",
+        )
+    )
+    result = await process_attached_kyc(state, runtime)
+    assert "messages" in result
+    last = result["messages"][0]
+    assert KYC_UPLOAD_ERROR_NOTE in str(getattr(last, "content", ""))
 
 
 def test_system_prompt_phase_guidance_no_step_numbers() -> None:

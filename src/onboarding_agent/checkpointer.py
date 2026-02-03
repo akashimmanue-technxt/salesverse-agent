@@ -3,6 +3,10 @@
 When running outside LangGraph API / langgraph dev, use the context manager
 here so the onboarding graph persists conversation state to MongoDB.
 
+See LangGraph [Persistence](https://docs.langchain.com/langgraph/persistence) (threads, checkpoints)
+and [Durable execution](https://docs.langchain.com/langgraph/durable-execution) (resume, durability modes)
+for details.
+
 Durable execution:
 - Use a checkpointer (this context manager or another, e.g. InMemorySaver) for durable execution.
 - Pass a thread_id in config for each invoke/stream so progress is tracked per conversation

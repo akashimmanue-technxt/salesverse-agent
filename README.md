@@ -86,10 +86,15 @@ The **onboarding agent** graph uses LangGraph memory so conversations can span m
 
   For a long-running server, run the server inside the `with` block. The default `graph` export remains without a checkpointer for use with `langgraph dev`; use `mongodb_checkpointer()` only when running standalone or outside the LangGraph platform.
 - **Long-term memory (store):** When the graph is run with a runtime that provides a store (e.g. LangGraph CLI with `langgraph.json` store config), the onboarding agent can read user-scoped data from the store. It uses the namespace `("onboarding", user_id)` and injects relevant prior onboarding context into the system prompt via semantic search over the last user message. Writing to the store (e.g. saving onboarding progress or preferences) can be added via tools or nodes that call `store.put(namespace, key, value)` with the same namespace.
+- **Image generation:** The `generate_image` tool is always available regardless of whether a customer exists. Users can ask for images, illustrations, or diagrams at any time. Requires `OPENAI_API_KEY` in the environment.
+
+See [Add memory](https://docs.langchain.com/langgraph/add-memory) (short-term and long-term memory, manage checkpoints) for details. For nested or multi-agent graphs, see [Subgraphs](https://docs.langchain.com/langgraph/use-subgraphs).
 
 ### Durable execution and thread ID
 
 For durable execution (pause/resume and recovery from failures), callers must pass a **config** that includes a **thread identifier** under `configurable`, for example: `{"configurable": {"thread_id": "your-thread-id"}}`. This tracks execution history for that conversation. When you run via **LangGraph API** or **`langgraph dev`**, the platform provides persistence and thread handling for you; when running standalone or in tests, you must compile the graph with a checkpointer (see above) and pass this config on every `invoke` or `stream` call.
+
+**Recursion limit:** You can cap the maximum number of graph steps per run by passing **`recursion_limit`** as a **top-level** config key (not inside `configurable`), e.g. `graph.invoke(inputs, config={"recursion_limit": 50, "configurable": {"thread_id": "1"}})`. LangGraph uses a default of 1000 steps in recent versions; exceeding the limit raises `GraphRecursionError`.
 
 ### Durability mode and resuming after a failure
 
@@ -97,12 +102,21 @@ You can tune how often checkpoints are written by passing **`durability`** when 
 
 To **resume after an error** (e.g. LLM outage), call `invoke` again with the **same** `thread_id` in config and **`None`** as the input. The workflow continues from the last successful checkpoint.
 
+See [Persistence](https://docs.langchain.com/langgraph/persistence) (threads, checkpoints, get_state, update_state) and [Durable execution](https://docs.langchain.com/langgraph/durable-execution) (resume, durability modes) for details.
+
+### Streaming and human-in-the-loop
+
+- **Streaming:** Use `graph.stream(inputs, config, stream_mode="updates")` or `graph.astream(...)` to get state deltas after each step, or `stream_mode="messages"` for token-by-token LLM output. See [Streaming](https://docs.langchain.com/langgraph/streaming) for modes (`values`, `updates`, `messages`, `custom`, `debug`).
+- **Interrupts:** For human-in-the-loop (approval, review-and-edit, tool-call approval), use `interrupt()` in a node and resume with `Command(resume=...)`; a checkpointer and `thread_id` in config are required. See [Interrupts](https://docs.langchain.com/langgraph/interrupts).
+
 ### Time-travel
 
 When the graph is run with checkpointing (checkpointer in-process, or platform-provided when using LangGraph API), you can inspect past checkpoints, optionally modify state at a checkpoint, and resume from that point (creating a new fork).
 
 - **In-process (standalone/tests):** Run with `invoke` or `stream` and config including `thread_id`. Use `graph.get_state_history(config)` to get past checkpoints (most recent first). Optionally call `graph.update_state(selected_state.config, values={...})` to create a new checkpoint with updated state (e.g. different or trimmed `messages`; updates go through reducers such as `add_messages`). Resume with `graph.invoke(None, new_config)` where `new_config` includes the same `thread_id` and the chosen `checkpoint_id` (from the selected state or from `update_state`’s return value). Steps before that checkpoint are replayed; steps after are re-executed.
 - **Server API:** When using the LangGraph SDK against a deployed agent, use `client.threads.get_history(thread_id)`, `client.threads.update_state(thread_id, values, checkpoint_id=...)`, and `client.runs.wait(thread_id, assistant_id, input=None, checkpoint_id=...)`. See [Time travel using the server API](https://docs.langchain.com/langsmith/human-in-the-loop-time-travel) and [Use time-travel (LangGraph)](https://docs.langchain.com/oss/python/langgraph/use-time-travel).
+
+See [Use time-travel](https://docs.langchain.com/langgraph/use-time-travel) for the full workflow (run graph, identify checkpoint, optionally update state, resume).
 
 ## How to evaluate
 
