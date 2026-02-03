@@ -124,19 +124,6 @@ def _should_summarize(state: State, ctx: Context) -> bool:
     return False
 
 
-def _last_message_has_image(state: State) -> bool:
-    """Return True if the last message is from a human and contains an image."""
-    messages = state["messages"]
-    if not messages:
-        return False
-    last = messages[-1]
-    role = getattr(last, "type", None) or getattr(last, "role", None)
-    if role not in ("human", "user"):
-        return False
-    content = getattr(last, "content", None)
-    return utils.parse_image_from_message_content(content) is not None
-
-
 def _get_context_from_config(config: RunnableConfig | None) -> Context | None:
     """Extract Context from config (Runtime or dict) for use in routers."""
     if config is None:
@@ -149,67 +136,11 @@ def _get_context_from_config(config: RunnableConfig | None) -> Context | None:
 
 
 def route_after_start(state: State, config: RunnableConfig | None = None) -> str:
-    """Route from START: summarize_if_needed, process_attached_kyc, or call_model."""
+    """Route from START: summarize_if_needed or call_model. Images go to call_model; model decides when to upload KYC."""
     ctx = _get_context_from_config(config)
     if ctx is not None and _should_summarize(state, ctx):
         return "summarize_if_needed"
-    if _last_message_has_image(state):
-        return "process_attached_kyc"
     return "call_model"
-
-
-def route_after_summarize(state: State, config: RunnableConfig | None = None) -> str:
-    """Route after summarize_if_needed: process_attached_kyc or call_model."""
-    if _last_message_has_image(state):
-        return "process_attached_kyc"
-    return "call_model"
-
-
-async def process_attached_kyc(state: State, runtime: Runtime[Context]) -> dict:
-    """If the last user message contains an inline KYC image, upload it and replace the message with a text note."""
-    messages = list(state["messages"])
-    if not messages:
-        return {}
-    last = messages[-1]
-    role = getattr(last, "type", None) or getattr(last, "role", None)
-    if role != "human" and role != "user":
-        return {}
-    content = getattr(last, "content", None)
-    parsed = utils.parse_image_from_message_content(content)
-    if not parsed:
-        return {}
-    base64_str, filename = parsed
-    ctx = runtime.context
-    customer_id = (ctx.customer_id or "").strip()
-    text_only = utils.text_from_content_parts(content)
-    if not customer_id:
-        note = f"\n\n{prompts.KYC_UPLOAD_NEED_CUSTOMER_NOTE}"
-        new_content = (text_only + note).strip() if text_only else prompts.KYC_UPLOAD_NEED_CUSTOMER_NOTE
-        new_last = HumanMessage(content=new_content)
-        return {"messages": [*messages[:-1], new_last]}
-    api_base_url = (ctx.api_base_url or "").strip()
-    api_key = ctx.api_key or ""
-    user_id = ctx.user_id or ""
-    if not api_base_url or not api_key:
-        return {}
-    result = await tools.upload_kyc_file(
-        api_base_url,
-        api_key,
-        user_id,
-        customer_id,
-        base64_str,
-        filename,
-        kyc_id_number=None,
-    )
-    if result.startswith("Error:") or result.startswith("API error"):
-        note = f"\n\n{prompts.KYC_UPLOAD_ERROR_NOTE}"
-        new_content = (text_only + note).strip() if text_only else prompts.KYC_UPLOAD_ERROR_NOTE
-        new_last = HumanMessage(content=new_content)
-        return {"messages": [*messages[:-1], new_last]}
-    success_note = f"\n\n{prompts.KYC_UPLOAD_SUCCESS_NOTE}"
-    new_content = (text_only + success_note).strip() if text_only else prompts.KYC_UPLOAD_SUCCESS_NOTE
-    new_last = HumanMessage(content=new_content)
-    return {"messages": [*messages[:-1], new_last]}
 
 
 async def summarize_if_needed(state: State, runtime: Runtime[Context]) -> dict:
@@ -295,6 +226,7 @@ async def call_model(state: State, runtime: Runtime[Context]) -> dict:
     sys = system_prompt.format(
         user_info=user_info + store_context,
         conversation_context=conversation_context,
+        date=datetime.now().strftime("%Y-%m-%d"),
         time=datetime.now().isoformat(),
     )
     messages = state["messages"]
@@ -329,23 +261,15 @@ _summarize_retry = RetryPolicy(max_attempts=3, initial_interval=1.0)
 _call_model_retry = RetryPolicy(max_attempts=3, initial_interval=1.0)
 _tools_retry = RetryPolicy(max_attempts=3, initial_interval=1.0)
 
-_process_attached_kyc_retry = RetryPolicy(max_attempts=3, initial_interval=1.0)
-
 builder = StateGraph(State, context_schema=Context)
 builder.add_node("summarize_if_needed", summarize_if_needed, retry_policy=_summarize_retry)
-builder.add_node("process_attached_kyc", process_attached_kyc, retry_policy=_process_attached_kyc_retry)
 builder.add_node("call_model", call_model, retry_policy=_call_model_retry)
 builder.add_conditional_edges(
     START,
     route_after_start,
-    ["summarize_if_needed", "process_attached_kyc", "call_model"],
+    ["summarize_if_needed", "call_model"],
 )
-builder.add_conditional_edges(
-    "summarize_if_needed",
-    route_after_summarize,
-    ["process_attached_kyc", "call_model"],
-)
-builder.add_edge("process_attached_kyc", "call_model")
+builder.add_edge("summarize_if_needed", "call_model")
 builder.add_node("execute_tools", tool_node, retry_policy=_tools_retry)
 builder.add_conditional_edges("call_model", route_message, ["execute_tools", END])
 builder.add_edge("execute_tools", "call_model")

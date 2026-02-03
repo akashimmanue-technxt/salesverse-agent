@@ -44,16 +44,23 @@ def filename_from_mime(mime_type: str) -> str:
 
 
 def parse_image_from_message_content(content: Any) -> tuple[str, str] | None:
-    """Parse the first image from message content (list of parts). Return (base64_str, filename) or None.
+    """Parse the first image from message content (list of parts) or from a message-like object. Return (base64_str, filename) or None.
 
+    Accepts either a list of content blocks or a message-like object (uses content_blocks then content).
     Supports:
     - OpenAI-style: {"type": "image_url", "image_url": {"url": "data:image/...;base64,..."}}
     - Standard: {"type": "image", "base64": "...", "mime_type": "image/jpeg"}
     - Standard: {"type": "image", "url": "data:image/...;base64,..."}
     """
-    if not isinstance(content, list):
-        return None
-    for part in content:
+    if isinstance(content, list):
+        parts = content
+    else:
+        parts = getattr(content, "content_blocks", None) if content is not None else None
+        if parts is None and content is not None:
+            parts = getattr(content, "content", None)
+        if not isinstance(parts, list):
+            return None
+    for part in parts:
         if not isinstance(part, dict):
             continue
         part_type = part.get("type")
@@ -88,24 +95,6 @@ def parse_image_from_message_content(content: Any) -> tuple[str, str] | None:
                     if base64_str:
                         return base64_str, filename_from_mime(mime_type)
     return None
-
-
-def text_from_content_parts(content: Any) -> str:
-    """Extract text from message content (list of parts). Non-text parts are skipped."""
-    if isinstance(content, str):
-        return content.strip()
-    if not isinstance(content, list):
-        return ""
-    parts = []
-    for block in content:
-        if isinstance(block, dict):
-            if block.get("type") == "text":
-                parts.append(block.get("text") or "")
-            elif "text" in block:
-                parts.append(block["text"])
-        else:
-            parts.append(str(block))
-    return " ".join(p for p in parts if p).strip()
 
 
 def load_chat_model(fully_specified_name: str) -> BaseChatModel:

@@ -4,13 +4,12 @@ import pytest
 import httpx
 from langgraph.checkpoint.memory import InMemorySaver
 
-from langchain_core.messages import HumanMessage
+from langchain_core.messages import AIMessage, HumanMessage
 
 from onboarding_agent.context import Context
 from onboarding_agent.graph import (
     ONBOARDING_TOOLS,
     builder,
-    process_attached_kyc,
 )
 from onboarding_agent import prompts
 from onboarding_agent.state import State
@@ -636,46 +635,3 @@ async def test_upload_kyc_document_mocked(mock_client_class) -> None:
     assert json_body["kycIdNumber"] == "A12345678"
 
 
-@patch("onboarding_agent.tools.httpx.AsyncClient")
-async def test_process_attached_kyc_integration_mocked_http(mock_client_class) -> None:
-    """Invoke process_attached_kyc with user message containing image_url data URL; mocked HTTP; assert success note."""
-    import base64
-
-    payload = base64.b64encode(b"fake passport image").decode("ascii")
-    upload_resp = _make_response(
-        200,
-        {
-            "success": True,
-            "data": {
-                "fileUrl": "https://s3.example.com/customer-onboarding/passport.jpg",
-                "fileId": "uuid-kyc",
-            },
-        },
-    )
-    put_resp = _make_response(200, {"id": "cust-123"})
-
-    mock_client = AsyncMock()
-    mock_client.post = AsyncMock(return_value=upload_resp)
-    mock_client.put = AsyncMock(return_value=put_resp)
-    mock_client.__aenter__ = AsyncMock(return_value=mock_client)
-    mock_client.__aexit__ = AsyncMock(return_value=None)
-    mock_client_class.return_value = mock_client
-
-    content = [
-        {"type": "text", "text": "here is my passport"},
-        {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{payload}"}},
-    ]
-    state = State(messages=[HumanMessage(content=content)])
-    runtime = _make_mock_runtime(
-        api_base_url="https://api.test.com",
-        api_key="key",
-        user_id="user-1",
-        customer_id="cust-123",
-    )
-    result = await process_attached_kyc(state, runtime)
-    assert "messages" in result
-    assert len(result["messages"]) == 1
-    last = result["messages"][0]
-    assert prompts.KYC_UPLOAD_SUCCESS_NOTE in str(getattr(last, "content", ""))
-    mock_client.post.assert_called_once()
-    mock_client.put.assert_called_once()

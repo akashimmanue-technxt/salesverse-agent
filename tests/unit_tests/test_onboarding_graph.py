@@ -4,7 +4,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from langchain_core.messages import AIMessage, HumanMessage
+from langchain_core.messages import HumanMessage
 
 from onboarding_agent.context import Context
 from onboarding_agent.graph import (
@@ -12,12 +12,9 @@ from onboarding_agent.graph import (
     _build_conversation_context,
     _build_user_info,
     _get_context_from_config,
-    _last_message_has_image,
     _should_summarize,
     _tools_for_context,
-    process_attached_kyc,
     route_after_start,
-    route_after_summarize,
     summarize_if_needed,
 )
 from onboarding_agent import prompts, tools
@@ -166,40 +163,6 @@ def test_should_summarize_above_message_trigger_returns_true() -> None:
     assert _should_summarize(state, ctx) is True
 
 
-# --- _last_message_has_image ---
-
-
-def test_last_message_has_image_empty_messages_returns_false() -> None:
-    """When there are no messages, _last_message_has_image returns False."""
-    state = State(messages=[])
-    assert _last_message_has_image(state) is False
-
-
-def test_last_message_has_image_no_image_returns_false() -> None:
-    """When last message is human but has no image content, _last_message_has_image returns False."""
-    state = State(messages=[HumanMessage(content="Hello, no image here.")])
-    assert _last_message_has_image(state) is False
-
-
-def test_last_message_has_image_with_image_returns_true() -> None:
-    """When last message is human and contains image_url, _last_message_has_image returns True."""
-    content = [
-        {"type": "text", "text": "My passport"},
-        {
-            "type": "image_url",
-            "image_url": {"url": "data:image/jpeg;base64,/9j/4AAQ"},
-        },
-    ]
-    state = State(messages=[HumanMessage(content=content)])
-    assert _last_message_has_image(state) is True
-
-
-def test_last_message_has_image_non_human_returns_false() -> None:
-    """When last message is not human (e.g. AI), _last_message_has_image returns False."""
-    state = State(messages=[AIMessage(content="")])
-    assert _last_message_has_image(state) is False
-
-
 # --- _get_context_from_config ---
 
 
@@ -231,12 +194,12 @@ def test_route_after_start_returns_summarize_when_trigger_met() -> None:
     assert route_after_start(state, _MockRuntime(ctx)) == "summarize_if_needed"
 
 
-def test_route_after_start_returns_process_attached_kyc_when_image() -> None:
-    """When last message has image and no summarization trigger, route to process_attached_kyc."""
+def test_route_after_start_returns_call_model_when_image() -> None:
+    """When last message has image and no summarization trigger, route to call_model (model decides if KYC upload)."""
     ctx = Context(user_id="u1", summarization_trigger_messages=None)
     content = [{"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,abc"}}]
     state = State(messages=[HumanMessage(content=content)])
-    assert route_after_start(state, _MockRuntime(ctx)) == "process_attached_kyc"
+    assert route_after_start(state, _MockRuntime(ctx)) == "call_model"
 
 
 def test_route_after_start_returns_call_model_otherwise() -> None:
@@ -258,22 +221,6 @@ def test_route_after_start_summarize_takes_precedence_over_image() -> None:
     content = [{"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,abc"}}]
     state = State(messages=[HumanMessage(content=content), HumanMessage(content=content)])
     assert route_after_start(state, _MockRuntime(ctx)) == "summarize_if_needed"
-
-
-# --- route_after_summarize ---
-
-
-def test_route_after_summarize_returns_process_attached_kyc_when_image() -> None:
-    """When last message has image, route to process_attached_kyc."""
-    content = [{"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,abc"}}]
-    state = State(messages=[HumanMessage(content=content)])
-    assert route_after_summarize(state, None) == "process_attached_kyc"
-
-
-def test_route_after_summarize_returns_call_model_when_no_image() -> None:
-    """When last message has no image, route to call_model."""
-    state = State(messages=[HumanMessage(content="Text only")])
-    assert route_after_summarize(state, None) == "call_model"
 
 
 @pytest.mark.anyio
@@ -690,6 +637,51 @@ async def test_upload_kyc_document_mocked_no_kyc_id_number(mock_client_class) ->
     assert "kycIdNumber" not in json_body
 
 
+@patch("onboarding_agent.tools.httpx.AsyncClient")
+async def test_upload_kyc_document_unpadded_base64_succeeds(mock_client_class) -> None:
+    """Upload succeeds when base64 string has no padding (e.g. from frontend); _sanitize_base64 adds it."""
+    import base64
+
+    raw = b"fake image"
+    padded_b64 = base64.b64encode(raw).decode("ascii")
+    assert padded_b64.endswith("=")
+    unpadded_b64 = padded_b64.rstrip("=")
+
+    upload_resp = MagicMock()
+    upload_resp.raise_for_status = MagicMock()
+    upload_resp.json.return_value = {
+        "success": True,
+        "data": {"fileUrl": "https://s3.example.com/doc.jpg"},
+    }
+    put_resp = MagicMock()
+    put_resp.raise_for_status = MagicMock()
+    mock_client = AsyncMock()
+    mock_client.post = AsyncMock(return_value=upload_resp)
+    mock_client.put = AsyncMock(return_value=put_resp)
+    mock_client.__aenter__ = AsyncMock(return_value=mock_client)
+    mock_client.__aexit__ = AsyncMock(return_value=None)
+    mock_client_class.return_value = mock_client
+
+    runtime = _MockRuntime(
+        Context(
+            user_id="u1",
+            customer_id="cust-123",
+            api_base_url="https://api.test.com",
+            api_key="key",
+        )
+    )
+    result = await tools.upload_kyc_document.coroutine(
+        file_content_base64=unpadded_b64,
+        filename="doc.jpg",
+        runtime=runtime,
+    )
+    assert "uploaded" in result.lower() or "customer" in result.lower()
+    mock_client.post.assert_called_once()
+    post_files = mock_client.post.call_args[1]["files"]
+    assert post_files["file"][0] == "doc.jpg"
+    assert post_files["file"][1] == raw
+
+
 def test_parse_image_from_message_content_no_image_returns_none() -> None:
     """parse_image_from_message_content returns None when content has no image part."""
     assert utils.parse_image_from_message_content("plain text") is None
@@ -726,89 +718,28 @@ def test_parse_image_from_message_content_image_base64_returns_base64_and_filena
     assert filename == "passport.png"
 
 
-async def test_process_attached_kyc_no_image_content_returns_empty() -> None:
-    """process_attached_kyc returns empty dict when last message has no image content."""
-    state = State(messages=[HumanMessage(content="hello")])
-    runtime = _MockRuntime(Context(user_id="u1", customer_id="cust-123"))
-    result = await process_attached_kyc(state, runtime)
-    assert result == {}
-
-
-async def test_process_attached_kyc_image_no_customer_id_adds_note() -> None:
-    """process_attached_kyc adds need-customer note when image present but no customer_id."""
-    import base64
-
-    payload = base64.b64encode(b"fake").decode("ascii")
-    content = [
-        {"type": "text", "text": "here is my passport"},
-        {"type": "image", "base64": payload, "mime_type": "image/jpeg"},
+def test_parse_image_from_message_content_message_like_uses_content_blocks() -> None:
+    """parse_image_from_message_content accepts message-like object and uses content_blocks then content."""
+    # Message-like with content_blocks (e.g. LangChain message)
+    message_with_blocks = MagicMock()
+    message_with_blocks.content_blocks = [
+        {"type": "text", "text": "passport"},
+        {"type": "image", "base64": "YWI=", "mime_type": "image/jpeg"},
     ]
-    state = State(messages=[HumanMessage(content=content)])
-    runtime = _MockRuntime(Context(user_id="u1", customer_id=""))
-    result = await process_attached_kyc(state, runtime)
-    assert "messages" in result
-    assert len(result["messages"]) == 1
-    last = result["messages"][0]
-    assert getattr(last, "content", "") and prompts.KYC_UPLOAD_NEED_CUSTOMER_NOTE in str(last.content)
-
-
-@patch("onboarding_agent.graph.tools.upload_kyc_file", new_callable=AsyncMock)
-async def test_process_attached_kyc_image_with_customer_id_uploads_and_replaces(
-    mock_upload: AsyncMock,
-) -> None:
-    """process_attached_kyc calls upload and replaces last message with success note when customer_id set."""
-    import base64
-
-    mock_upload.return_value = "KYC document uploaded and customer updated with document URL."
-    payload = base64.b64encode(b"fake image").decode("ascii")
-    content = [
-        {"type": "text", "text": "pls find the passport"},
-        {"type": "image", "base64": payload, "mime_type": "image/jpeg"},
-    ]
-    state = State(messages=[HumanMessage(content=content)])
-    runtime = _MockRuntime(
-        Context(
-            user_id="u1",
-            customer_id="cust-123",
-            api_base_url="https://api.test.com",
-            api_key="key",
-        )
-    )
-    result = await process_attached_kyc(state, runtime)
-    assert "messages" in result
-    assert len(result["messages"]) == 1
-    last = result["messages"][0]
-    assert prompts.KYC_UPLOAD_SUCCESS_NOTE in str(getattr(last, "content", ""))
-    mock_upload.assert_called_once()
-    args = mock_upload.call_args[0]
-    assert len(args) >= 6
-    assert args[4] == payload
-    assert args[5] == "passport.jpg"
-
-
-@patch("onboarding_agent.graph.tools.upload_kyc_file", new_callable=AsyncMock)
-async def test_process_attached_kyc_upload_error_adds_error_note(mock_upload: AsyncMock) -> None:
-    """process_attached_kyc adds error note when upload_kyc_file returns an error."""
-    import base64
-
-    mock_upload.return_value = "Error: API base URL is not configured."
-    content = [
-        {"type": "text", "text": "attached"},
-        {"type": "image", "base64": base64.b64encode(b"x").decode("ascii"), "mime_type": "image/jpeg"},
-    ]
-    state = State(messages=[HumanMessage(content=content)])
-    runtime = _MockRuntime(
-        Context(
-            user_id="u1",
-            customer_id="cust-123",
-            api_base_url="https://api.test.com",
-            api_key="key",
-        )
-    )
-    result = await process_attached_kyc(state, runtime)
-    assert "messages" in result
-    last = result["messages"][0]
-    assert prompts.KYC_UPLOAD_ERROR_NOTE in str(getattr(last, "content", ""))
+    message_with_blocks.content = []
+    result = utils.parse_image_from_message_content(message_with_blocks)
+    assert result is not None
+    b64, filename = result
+    assert b64 == "YWI="
+    assert filename == "passport.jpg"
+    # Message-like with only content (no content_blocks) still works
+    message_content_only = MagicMock()
+    message_content_only.content_blocks = None
+    message_content_only.content = [{"type": "image", "base64": "YWJj", "mime_type": "image/png"}]
+    result2 = utils.parse_image_from_message_content(message_content_only)
+    assert result2 is not None
+    assert result2[0] == "YWJj"
+    assert result2[1] == "passport.png"
 
 
 def test_system_prompt_structure_and_placeholders() -> None:
@@ -819,18 +750,21 @@ def test_system_prompt_structure_and_placeholders() -> None:
     assert "Steps 1" in prompts.SYSTEM_PROMPT or "Steps 1–6" in prompts.SYSTEM_PROMPT
     assert "{user_info}" in prompts.SYSTEM_PROMPT
     assert "{time}" in prompts.SYSTEM_PROMPT
+    assert "{date}" in prompts.SYSTEM_PROMPT
     assert "{conversation_context}" in prompts.SYSTEM_PROMPT
     assert "Step 1 of 6" not in prompts.SYSTEM_PROMPT
     assert "Step 2 of 6" not in prompts.SYSTEM_PROMPT
 
 
 def test_default_system_prompt_formats_with_conversation_context() -> None:
-    """Default system prompt formats with user_info, conversation_context, and time."""
+    """Default system prompt formats with user_info, conversation_context, date, and time."""
     filled = prompts.SYSTEM_PROMPT.format(
         user_info="Current user ID: u1. No customer linked.",
         conversation_context="Reminder: Use details already provided.",
+        date="2025-01-15",
         time="2025-01-01T00:00:00",
     )
     assert "Current user ID: u1" in filled
     assert "Reminder: Use details already provided" in filled
+    assert "2025-01-15" in filled
     assert "2025-01-01T00:00:00" in filled

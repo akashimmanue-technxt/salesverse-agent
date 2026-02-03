@@ -34,6 +34,9 @@ class Context:
     customer_id: str = ""
     """Already-created customer ID; set via CUSTOMER_ID env. Used by get_customer (config only)."""
 
+    app_origin: str = "https://salesverse-dev.inxtuniverse.com"
+    """Frontend origin for preview/payment links (e.g. https://salesverse-dev.inxtuniverse.com). Set via APP_ORIGIN env."""
+
     max_messages: int | None = None
     """If set, only the last N messages are sent to the model (avoids context overflow). Set via MAX_MESSAGES env (integer)."""
 

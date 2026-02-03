@@ -15,8 +15,25 @@ from langchain.tools import ToolRuntime
 from langchain_core.tools import tool
 
 from onboarding_agent.context import Context
+from onboarding_agent.prompts import KYC_UPLOAD_SUCCESS_NOTE
 
 logger = logging.getLogger(__name__)
+
+
+def _sanitize_base64(s: str) -> str:
+    """Extract and clean base64 payload for decoding. Handles data URLs, trailing garbage, and missing padding."""
+    if ";base64," in s:
+        s = s.split(";base64,", 1)[1]
+    s = "".join(s.split())  # strip all whitespace including newlines
+    # Keep only base64 alphabet to avoid "Excess data after padding"
+    s = "".join(c for c in s if c in "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=")
+    # Ensure padding so length is multiple of 4 (fixes "Incorrect padding" when client sends unpadded base64)
+    r = len(s) % 4
+    if r == 2:
+        s += "=="
+    elif r == 3:
+        s += "="
+    return s
 
 
 def _api_headers(
@@ -595,12 +612,12 @@ async def upload_kyc_file(
 ) -> str:
     """Upload a KYC file to the backend and update the customer with the document URL.
 
-    Shared by the upload_kyc_document tool and the process_attached_kyc graph node.
+    Used by the upload_kyc_document tool.
     Returns a success message string or an error message starting with "Error:".
     """
     filename = (filename or "document.jpg").strip()
     try:
-        content_bytes = base64.b64decode(file_content_base64, validate=True)
+        content_bytes = base64.b64decode(_sanitize_base64(file_content_base64), validate=True)
     except Exception as e:
         return f"Error: invalid base64 file content: {e!s}"
     mime_type = _mime_type_from_filename(filename)
@@ -642,7 +659,7 @@ async def upload_kyc_file(
         return f"File uploaded but API error updating customer: {e.response.status_code}: {e.response.text}"
     except Exception as e:
         return f"File uploaded but error updating customer: {e!s}"
-    msg = "KYC document uploaded and customer updated with document URL."
+    msg = KYC_UPLOAD_SUCCESS_NOTE
     if body.get("kycIdNumber"):
         msg += f" IC/passport number saved: {body['kycIdNumber']}."
     return msg
@@ -786,7 +803,7 @@ async def _upload_signature_file(
     """Upload signature image and update customer with eSignature, eSignatureDate, acceptedTermsAndConditions."""
     filename = (filename or "signature.png").strip()
     try:
-        content_bytes = base64.b64decode(file_content_base64, validate=True)
+        content_bytes = base64.b64decode(_sanitize_base64(file_content_base64), validate=True)
     except Exception as e:
         return f"Error: invalid base64 file content: {e!s}"
     mime_type = _mime_type_from_filename(filename)
