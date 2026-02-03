@@ -1,5 +1,6 @@
 """Define the onboarding agent's API tools."""
 
+import base64
 import json
 import logging
 import os
@@ -74,7 +75,10 @@ async def get_customer_products(
 ) -> str:
     """Fetch available insurance products from the backend API.
 
-    Use this when the user asks about products, plans, or options.
+    Use only after (1) the customer has been asked to upload Passport or IC and
+    that has been recorded where possible, and (2) occupation, priority based on
+    needs, and risk profile have been collected. Use get_customer to verify; if
+    any are missing, ask the user first before calling this tool.
     page and limit control pagination (optional).
 
     Args:
@@ -193,12 +197,13 @@ async def update_customer(
     residential_address_city: str | None = None,
     residential_address_telephone: str | None = None,
     payment_frequency: str | None = None,
+    product_with_plan: str | None = None,
 ) -> str:
     """Update an existing customer in the backend API.
 
     Use after Phase 1 to save full basic and KYC data (e.g. kycIdProof, nationality),
     after Phase 2 to save occupation, priorityBasedOnNeeds, and riskProfile,
-    and later for address (residentialAddress) and payment frequency.
+    and later for address (residentialAddress), payment frequency, and product selection (productWithPlan).
     Customer ID comes from config; do not ask the user for it.
     Send only the fields you have collected (partial updates are supported).
 
@@ -221,6 +226,7 @@ async def update_customer(
         residential_address_city: City for residential address.
         residential_address_telephone: Telephone for residential address.
         payment_frequency: e.g. Annual, Monthly, Quarterly.
+        product_with_plan: JSON string of the productWithPlan object (productName, gender, eligibility, coverage, coverageLimits, sumInsured, riders, plans). Use the structure returned from get_customer_products or built from user selection.
     """
     ctx = runtime.context
     api_base_url = ctx.api_base_url
@@ -278,6 +284,14 @@ async def update_customer(
             body["residentialAddress"]["telephone"] = residential_address_telephone
     if payment_frequency is not None:
         body["paymentFrequency"] = payment_frequency
+    if product_with_plan is not None:
+        product_with_plan = product_with_plan.strip()
+        if not product_with_plan:
+            return "Error: product_with_plan cannot be empty when provided."
+        try:
+            body["productWithPlan"] = json.loads(product_with_plan)
+        except json.JSONDecodeError as e:
+            return f"Error: product_with_plan must be valid JSON. {e!s}"
     if not body:
         return "Error: Provide at least one field to update."
     try:
@@ -293,6 +307,112 @@ async def update_customer(
         return f"API error {e.response.status_code}: {e.response.text}"
     except Exception as e:
         return f"Error updating customer: {e!s}"
+
+
+def _mime_type_from_filename(filename: str) -> str:
+    """Infer MIME type from filename extension. Default image/jpeg."""
+    if not filename:
+        return "image/jpeg"
+    lower = filename.lower()
+    if lower.endswith(".png"):
+        return "image/png"
+    if lower.endswith(".jpg") or lower.endswith(".jpeg"):
+        return "image/jpeg"
+    if lower.endswith(".webp"):
+        return "image/webp"
+    if lower.endswith(".gif"):
+        return "image/gif"
+    return "image/jpeg"
+
+
+def _upload_headers(api_key: str, user_id: str) -> dict[str, str]:
+    """Headers for file upload (no Content-Type; httpx sets multipart boundary)."""
+    headers: dict[str, str] = {"Accept": "application/json"}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+    if user_id:
+        headers["currentuser"] = json.dumps({"id": user_id})
+    return headers
+
+
+@tool
+async def upload_kyc_document(
+    file_content_base64: str,
+    filename: str,
+    kyc_id_number: str | None = None,
+    *,
+    runtime: ToolRuntime[Context],
+) -> str:
+    """Upload a KYC document (Passport or IC image) and update the customer with the document URL and optional ID number.
+
+    Use only after a customer has been created (create_customer). Use when the user provides or uploads a Passport or IC image. Uploads the file to the backend,
+    then updates the current customer with kycIdProof (file URL) and optionally kycIdNumber.
+    The customer ID comes from config; do not ask the user for it.
+
+    Args:
+        file_content_base64: Base64-encoded file content (e.g. from a chat attachment).
+        filename: Original filename (e.g. pass.jpg) for multipart and MIME type.
+        kyc_id_number: Optional IC or passport number to save with the customer.
+    """
+    ctx = runtime.context
+    api_base_url = ctx.api_base_url
+    api_key = ctx.api_key
+    user_id = ctx.user_id
+    customer_id = (ctx.customer_id or "").strip()
+    if not api_base_url:
+        return "Error: API base URL is not configured. Set API_BASE_URL."
+    if not api_key:
+        return "Error: API key is not configured. Set API_KEY."
+    if not customer_id:
+        return "Error: Customer ID is not configured. Set CUSTOMER_ID to upload a KYC document."
+    filename = (filename or "document.jpg").strip()
+    try:
+        content_bytes = base64.b64decode(file_content_base64, validate=True)
+    except Exception as e:
+        return f"Error: invalid base64 file content: {e!s}"
+    mime_type = _mime_type_from_filename(filename)
+    upload_url = f"{api_base_url.rstrip('/')}/api/file-upload/single/file"
+    upload_headers = _upload_headers(api_key, user_id)
+    try:
+        async with httpx.AsyncClient() as client:
+            resp = await client.post(
+                upload_url,
+                headers=upload_headers,
+                files={"file": (filename, content_bytes, mime_type)},
+                data={"folder": "customer-onboarding", "fileType": "image"},
+                timeout=60.0,
+            )
+            resp.raise_for_status()
+            data = resp.json()
+    except httpx.HTTPStatusError as e:
+        return f"API error uploading file: {e.response.status_code}: {e.response.text}"
+    except Exception as e:
+        return f"Error uploading file: {e!s}"
+    if not data.get("success") or not isinstance(data.get("data"), dict):
+        return "Error: upload response missing success or data."
+    file_url = data["data"].get("fileUrl")
+    if not file_url:
+        return "Error: upload response missing data.fileUrl."
+    put_url = f"{api_base_url.rstrip('/')}/customers/{customer_id}"
+    put_headers = _api_headers(api_key, user_id)
+    body: dict[str, Any] = {"kycIdProof": file_url}
+    if kyc_id_number is not None and (kyc_id_number or "").strip():
+        body["kycIdNumber"] = kyc_id_number.strip()
+    try:
+        async with httpx.AsyncClient() as client:
+            put_resp = await client.put(
+                put_url, headers=put_headers, json=body, timeout=30.0
+            )
+            put_resp.raise_for_status()
+            logger.info("KYC document uploaded and customer updated: %s", file_url)
+    except httpx.HTTPStatusError as e:
+        return f"File uploaded but API error updating customer: {e.response.status_code}: {e.response.text}"
+    except Exception as e:
+        return f"File uploaded but error updating customer: {e!s}"
+    msg = "KYC document uploaded and customer updated with document URL."
+    if body.get("kycIdNumber"):
+        msg += f" IC/passport number saved: {body['kycIdNumber']}."
+    return msg
 
 
 def _is_gpt_image_model(model: str) -> bool:

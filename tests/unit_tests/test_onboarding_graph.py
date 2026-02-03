@@ -28,7 +28,7 @@ class _MockRuntime:
 
 
 def test_build_user_info_with_customer_id() -> None:
-    """With customer_id set (config), prompt includes customer ID and 'Customer already exists'."""
+    """With customer_id set (config), prompt includes customer ID and flow reminder."""
     ctx = Context(user_id="u1", customer_id="cust-123")
     runtime = _MockRuntime(ctx)
     text = _build_user_info(runtime)
@@ -37,10 +37,13 @@ def test_build_user_info_with_customer_id() -> None:
     assert "Customer already exists" in text
     assert "get_customer" in text
     assert "update_customer" in text
+    assert "Before suggesting products" in text
+    assert "passport/IC upload" in text
+    assert "occupation" in text
 
 
 def test_build_user_info_without_customer_id() -> None:
-    """Without customer_id, prompt instructs to create a customer first."""
+    """Without customer_id, prompt instructs to create a customer first and not to upload file until then."""
     ctx = Context(user_id="u1", customer_id="")
     runtime = _MockRuntime(ctx)
     text = _build_user_info(runtime)
@@ -49,6 +52,8 @@ def test_build_user_info_without_customer_id() -> None:
     assert "create a customer first" in text
     assert "create_customer" in text
     assert "Do not call get_customer" in text and "until" in text
+    assert "upload_kyc_document" in text
+    assert "Do not attempt file upload" in text
 
 
 def test_tools_for_context_with_customer_id_returns_all_tools() -> None:
@@ -60,6 +65,7 @@ def test_tools_for_context_with_customer_id_returns_all_tools() -> None:
     assert tools.get_customer_products in result
     assert tools.create_customer in result
     assert tools.update_customer in result
+    assert tools.upload_kyc_document in result
     assert len(result) == len(ONBOARDING_TOOLS)
 
 
@@ -370,11 +376,149 @@ async def test_update_customer_residential_address_and_payment_frequency_mocked(
     assert json_body["paymentFrequency"] == "Annual"
 
 
+@patch("onboarding_agent.tools.httpx.AsyncClient")
+async def test_update_customer_product_with_plan_mocked(mock_client_class) -> None:
+    """Test update_customer sends productWithPlan in PUT body when product_with_plan JSON is provided."""
+    product_json = '{"productName":"M-Health (Male)","gender":"male","eligibility":"Age 1 month - 60 years","coverage":[],"coverageLimits":{},"sumInsured":"RM 20,000 – RM 250,000","riders":[],"plans":[]}'
+    mock_resp = MagicMock()
+    mock_resp.raise_for_status = MagicMock()
+    mock_resp.json.return_value = {"id": "cust-123", "productWithPlan": {"productName": "M-Health (Male)"}}
+    mock_client = AsyncMock()
+    mock_client.put = AsyncMock(return_value=mock_resp)
+    mock_client.__aenter__ = AsyncMock(return_value=mock_client)
+    mock_client.__aexit__ = AsyncMock(return_value=None)
+    mock_client_class.return_value = mock_client
+
+    runtime = _MockRuntime(
+        Context(
+            user_id="u1",
+            customer_id="cust-123",
+            api_base_url="https://api.test.com",
+            api_key="key",
+        )
+    )
+    result = await tools.update_customer.coroutine(
+        runtime=runtime,
+        product_with_plan=product_json,
+    )
+    assert "cust-123" in result or "M-Health" in result
+    mock_client.put.assert_called_once()
+    call_args = mock_client.put.call_args
+    json_body = call_args[1]["json"]
+    assert "productWithPlan" in json_body
+    assert json_body["productWithPlan"]["productName"] == "M-Health (Male)"
+    assert json_body["productWithPlan"]["gender"] == "male"
+    assert json_body["productWithPlan"]["eligibility"] == "Age 1 month - 60 years"
+    assert json_body["productWithPlan"]["sumInsured"] == "RM 20,000 – RM 250,000"
+    assert json_body["productWithPlan"]["coverage"] == []
+    assert json_body["productWithPlan"]["riders"] == []
+    assert json_body["productWithPlan"]["plans"] == []
+
+
+@patch("onboarding_agent.tools.httpx.AsyncClient")
+async def test_upload_kyc_document_mocked(mock_client_class) -> None:
+    """Test upload_kyc_document POSTs file then PUTs customer with kycIdProof and kycIdNumber."""
+    import base64
+
+    upload_resp = MagicMock()
+    upload_resp.raise_for_status = MagicMock()
+    upload_resp.json.return_value = {
+        "success": True,
+        "data": {
+            "fileUrl": "https://s3.example.com/customer-onboarding/doc.jpg",
+            "fileId": "uuid-1",
+        },
+    }
+    put_resp = MagicMock()
+    put_resp.raise_for_status = MagicMock()
+    put_resp.json.return_value = {"id": "cust-123"}
+
+    mock_client = AsyncMock()
+    mock_client.post = AsyncMock(return_value=upload_resp)
+    mock_client.put = AsyncMock(return_value=put_resp)
+    mock_client.__aenter__ = AsyncMock(return_value=mock_client)
+    mock_client.__aexit__ = AsyncMock(return_value=None)
+    mock_client_class.return_value = mock_client
+
+    runtime = _MockRuntime(
+        Context(
+            user_id="u1",
+            customer_id="cust-123",
+            api_base_url="https://api.test.com",
+            api_key="key",
+        )
+    )
+    file_b64 = base64.b64encode(b"fake image content").decode("ascii")
+    result = await tools.upload_kyc_document.coroutine(
+        file_content_base64=file_b64,
+        filename="pass.jpg",
+        kyc_id_number="A12345678",
+        runtime=runtime,
+    )
+    assert "uploaded" in result.lower() and "customer" in result.lower()
+    mock_client.post.assert_called_once()
+    post_call = mock_client.post.call_args
+    assert "/api/file-upload/single/file" in post_call[0][0]
+    assert post_call[1]["files"]["file"][0] == "pass.jpg"
+    assert post_call[1]["data"] == {"folder": "customer-onboarding", "fileType": "image"}
+    mock_client.put.assert_called_once()
+    put_call = mock_client.put.call_args
+    assert "/customers/cust-123" in put_call[0][0]
+    json_body = put_call[1]["json"]
+    assert json_body["kycIdProof"] == "https://s3.example.com/customer-onboarding/doc.jpg"
+    assert json_body["kycIdNumber"] == "A12345678"
+
+
+@patch("onboarding_agent.tools.httpx.AsyncClient")
+async def test_upload_kyc_document_mocked_no_kyc_id_number(mock_client_class) -> None:
+    """Test upload_kyc_document PUT body has kycIdProof only when kyc_id_number not provided."""
+    import base64
+
+    upload_resp = MagicMock()
+    upload_resp.raise_for_status = MagicMock()
+    upload_resp.json.return_value = {
+        "success": True,
+        "data": {"fileUrl": "https://s3.example.com/doc.jpg"},
+    }
+    put_resp = MagicMock()
+    put_resp.raise_for_status = MagicMock()
+    put_resp.json.return_value = {"id": "cust-123"}
+
+    mock_client = AsyncMock()
+    mock_client.post = AsyncMock(return_value=upload_resp)
+    mock_client.put = AsyncMock(return_value=put_resp)
+    mock_client.__aenter__ = AsyncMock(return_value=mock_client)
+    mock_client.__aexit__ = AsyncMock(return_value=None)
+    mock_client_class.return_value = mock_client
+
+    runtime = _MockRuntime(
+        Context(
+            user_id="u1",
+            customer_id="cust-123",
+            api_base_url="https://api.test.com",
+            api_key="key",
+        )
+    )
+    file_b64 = base64.b64encode(b"x").decode("ascii")
+    await tools.upload_kyc_document.coroutine(
+        file_content_base64=file_b64,
+        filename="ic.png",
+        runtime=runtime,
+    )
+    put_call = mock_client.put.call_args
+    json_body = put_call[1]["json"]
+    assert json_body["kycIdProof"] == "https://s3.example.com/doc.jpg"
+    assert "kycIdNumber" not in json_body
+
+
 def test_system_prompt_phase_guidance_no_step_numbers() -> None:
-    """System prompt uses friendly phase names and does not say 'Step X of 6'."""
+    """System prompt has order, onboarding flow rules, and does not say 'Step X of 6'."""
     from onboarding_agent import prompts
 
-    assert "Getting to know you" in prompts.SYSTEM_PROMPT
-    assert "Understanding your needs" in prompts.SYSTEM_PROMPT
+    assert "Order" in prompts.SYSTEM_PROMPT
+    assert "Create a customer first" in prompts.SYSTEM_PROMPT
+    assert "Onboarding flow" in prompts.SYSTEM_PROMPT
+    assert "Phase 2" in prompts.SYSTEM_PROMPT
+    assert "get_customer to check" in prompts.SYSTEM_PROMPT
     assert "Step 1 of 6" not in prompts.SYSTEM_PROMPT
     assert "Step 2 of 6" not in prompts.SYSTEM_PROMPT

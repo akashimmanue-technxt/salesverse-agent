@@ -1,5 +1,10 @@
 """Graph for insurance customer onboarding.
 
+Aligns with LangGraph Thinking in LangGraph and Workflows/agents: agent pattern (LLM + tools loop),
+discrete nodes (summarize_if_needed, call_model, execute_tools), raw state (messages only; prompts
+built in nodes), and the error table below. Checkpointer omitted for LangGraph API; use
+builder.compile(checkpointer=...) or mongodb_checkpointer() for standalone durable execution.
+
 Error-handling strategy (Thinking in LangGraph):
 - Transient (network, rate limits): retry via RetryPolicy on summarize_if_needed and execute_tools.
 - LLM-recoverable (tool failures, parsing): tools return error strings → tool results → loop to call_model; summarization uses fallback text on LLM failure.
@@ -31,6 +36,7 @@ ONBOARDING_TOOLS = [
     tools.get_customer_products,
     tools.create_customer,
     tools.update_customer,
+    tools.upload_kyc_document,
     tools.generate_image,
 ]
 
@@ -45,10 +51,15 @@ def _build_user_info(runtime: Runtime[Context]) -> str:
         parts.append(
             "Customer already exists; you may use get_customer, update_customer, and other tools as needed."
         )
+        parts.append(
+            "Before suggesting products, ensure passport/IC upload and occupation, "
+            "priority based on needs, and risk profile are collected (use get_customer to check)."
+        )
     else:
         parts.append(
             "No customer is linked yet. You must create a customer first using the "
-            "create_customer tool. Do not call get_customer or update_customer until a customer has been created."
+            "create_customer tool. Do not call get_customer or update_customer until a customer has been created. "
+            "Do not attempt file upload (upload_kyc_document) until a customer has been created."
         )
     return " ".join(parts).strip() or ""
 
@@ -223,8 +234,9 @@ builder.add_edge("summarize_if_needed", "call_model")
 builder.add_node("execute_tools", tool_node, retry_policy=_tools_retry)
 builder.add_conditional_edges("call_model", route_message, ["execute_tools", END])
 builder.add_edge("execute_tools", "summarize_if_needed")
-# Compiling with a checkpointer (e.g. builder.compile(checkpointer=InMemorySaver())) enables
-# time-travel: get_state_history, update_state, and resume from a checkpoint via invoke(None, config).
+# With LangGraph API / langgraph dev, persistence is handled by the platform; do not pass a custom
+# checkpointer here. For standalone use (e.g. tests), compile with a checkpointer to enable durable
+# execution: builder.compile(checkpointer=InMemorySaver()) or use mongodb_checkpointer().
 graph = builder.compile()
 graph.name = "OnboardingAgent"
 

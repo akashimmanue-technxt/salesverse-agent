@@ -23,6 +23,11 @@ def test_onboarding_graph_binds_update_customer() -> None:
     assert tools.update_customer in ONBOARDING_TOOLS
 
 
+def test_onboarding_graph_binds_upload_kyc_document() -> None:
+    """Graph includes upload_kyc_document in ONBOARDING_TOOLS so the model can upload KYC when customer exists."""
+    assert tools.upload_kyc_document in ONBOARDING_TOOLS
+
+
 @pytest.mark.skipif(
     not __import__("os").environ.get("OPENAI_API_KEY"),
     reason="OPENAI_API_KEY not set; graph invoke requires LLM",
@@ -363,3 +368,92 @@ async def test_update_customer_residential_address_and_payment_frequency_mocked(
     assert json_body["residentialAddress"]["city"] == "city-id"
     assert json_body["residentialAddress"]["telephone"] == "01231823123"
     assert json_body["paymentFrequency"] == "Annual"
+
+
+@patch("onboarding_agent.tools.httpx.AsyncClient")
+async def test_update_customer_product_with_plan_mocked(mock_client_class) -> None:
+    """Test update_customer sends productWithPlan in PUT body when product_with_plan JSON is provided."""
+    product_json = '{"productName":"M-Health (Male)","gender":"male","eligibility":"Age 1 month - 60 years","coverage":[],"coverageLimits":{},"sumInsured":"RM 20,000 – RM 250,000","riders":[],"plans":[]}'
+    mock_client = AsyncMock()
+    mock_client.put = AsyncMock(
+        return_value=_make_response(
+            200,
+            {"id": "cust-123", "productWithPlan": {"productName": "M-Health (Male)"}},
+        )
+    )
+    mock_client.__aenter__ = AsyncMock(return_value=mock_client)
+    mock_client.__aexit__ = AsyncMock(return_value=None)
+    mock_client_class.return_value = mock_client
+
+    runtime = _make_mock_runtime(
+        api_base_url="https://api.test.com",
+        api_key="key",
+        user_id="user-1",
+        customer_id="cust-123",
+    )
+    result = await tools.update_customer.coroutine(
+        runtime=runtime,
+        product_with_plan=product_json,
+    )
+    assert "cust-123" in result or "M-Health" in result
+    call_args = mock_client.put.call_args
+    json_body = call_args[1]["json"]
+    assert "productWithPlan" in json_body
+    assert json_body["productWithPlan"]["productName"] == "M-Health (Male)"
+    assert json_body["productWithPlan"]["gender"] == "male"
+    assert json_body["productWithPlan"]["eligibility"] == "Age 1 month - 60 years"
+    assert json_body["productWithPlan"]["sumInsured"] == "RM 20,000 – RM 250,000"
+    assert json_body["productWithPlan"]["coverage"] == []
+    assert json_body["productWithPlan"]["riders"] == []
+    assert json_body["productWithPlan"]["plans"] == []
+
+
+@patch("onboarding_agent.tools.httpx.AsyncClient")
+async def test_upload_kyc_document_mocked(mock_client_class) -> None:
+    """Test upload_kyc_document POSTs file then PUTs customer with kycIdProof and kycIdNumber."""
+    import base64
+
+    upload_resp = _make_response(
+        200,
+        {
+            "success": True,
+            "data": {
+                "fileUrl": "https://s3.example.com/customer-onboarding/doc.jpg",
+                "fileId": "uuid-1",
+            },
+        },
+    )
+    put_resp = _make_response(200, {"id": "cust-123"})
+
+    mock_client = AsyncMock()
+    mock_client.post = AsyncMock(return_value=upload_resp)
+    mock_client.put = AsyncMock(return_value=put_resp)
+    mock_client.__aenter__ = AsyncMock(return_value=mock_client)
+    mock_client.__aexit__ = AsyncMock(return_value=None)
+    mock_client_class.return_value = mock_client
+
+    runtime = _make_mock_runtime(
+        api_base_url="https://api.test.com",
+        api_key="key",
+        user_id="user-1",
+        customer_id="cust-123",
+    )
+    file_b64 = base64.b64encode(b"fake image content").decode("ascii")
+    result = await tools.upload_kyc_document.coroutine(
+        file_content_base64=file_b64,
+        filename="pass.jpg",
+        kyc_id_number="A12345678",
+        runtime=runtime,
+    )
+    assert "uploaded" in result.lower() and "customer" in result.lower()
+    mock_client.post.assert_called_once()
+    post_call = mock_client.post.call_args
+    assert "/api/file-upload/single/file" in post_call[0][0]
+    assert post_call[1]["files"]["file"][0] == "pass.jpg"
+    assert post_call[1]["data"] == {"folder": "customer-onboarding", "fileType": "image"}
+    mock_client.put.assert_called_once()
+    put_call = mock_client.put.call_args
+    assert "/customers/cust-123" in put_call[0][0]
+    json_body = put_call[1]["json"]
+    assert json_body["kycIdProof"] == "https://s3.example.com/customer-onboarding/doc.jpg"
+    assert json_body["kycIdNumber"] == "A12345678"

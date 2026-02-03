@@ -71,7 +71,20 @@ The **onboarding agent** graph uses LangGraph memory so conversations can span m
 
 - **LangGraph API / `langgraph dev`:** When you run via LangGraph API or `langgraph dev`, persistence is provided automatically by the platform. The graph must not be compiled with a custom checkpointer in its definition; the platform attaches one for you.
 - **Short-term memory (checkpointer):** When running standalone or in tests, compile the graph with a checkpointer (e.g. `InMemorySaver()`) so conversation state is persisted per thread. Callers must pass a config that includes `thread_id` under `configurable`, for example: `{"configurable": {"thread_id": "your-thread-id"}}`. Without this, each invoke is effectively a new conversation.
-- **Production:** For production or multi-instance deployments (outside LangGraph API), compile the graph with a DB-backed checkpointer (e.g. `PostgresSaver`, `RedisSaver`) instead of `InMemorySaver`. Run `checkpointer.setup()` (or the equivalent for your backend) the first time you use it.
+- **Production:** For production or multi-instance deployments (outside LangGraph API), compile the graph with a DB-backed checkpointer (e.g. `PostgresSaver`, `RedisSaver`, or MongoDB via `mongodb_checkpointer`) instead of `InMemorySaver`. Run `checkpointer.setup()` (or the equivalent for your backend) the first time you use it where applicable.
+- **MongoDB checkpointer (standalone/production):** The project includes `langgraph-checkpoint-mongodb` and a helper for MongoDB-backed persistence. Set `MONGODB_URI` in your environment (optional `MONGODB_DB_NAME`; if unset, the database name is taken from the URI path or defaults to `checkpoint`). Use the context manager so the graph and checkpointer stay valid for the process lifetime:
+
+  ```python
+  from onboarding_agent import mongodb_checkpointer
+
+  with mongodb_checkpointer() as (checkpointer, graph):
+      result = graph.invoke(
+          {"messages": [{"role": "user", "content": "Hi"}]},
+          {"configurable": {"thread_id": "your-thread-id"}},
+      )
+  ```
+
+  For a long-running server, run the server inside the `with` block. The default `graph` export remains without a checkpointer for use with `langgraph dev`; use `mongodb_checkpointer()` only when running standalone or outside the LangGraph platform.
 - **Long-term memory (store):** When the graph is run with a runtime that provides a store (e.g. LangGraph CLI with `langgraph.json` store config), the onboarding agent can read user-scoped data from the store. It uses the namespace `("onboarding", user_id)` and injects relevant prior onboarding context into the system prompt via semantic search over the last user message. Writing to the store (e.g. saving onboarding progress or preferences) can be added via tools or nodes that call `store.put(namespace, key, value)` with the same namespace.
 
 ### Durable execution and thread ID
