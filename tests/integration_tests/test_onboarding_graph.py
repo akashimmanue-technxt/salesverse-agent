@@ -1,8 +1,11 @@
-from unittest.mock import AsyncMock, patch
+import tempfile
+from pathlib import Path
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 import httpx
 from langgraph.checkpoint.memory import InMemorySaver
+from langgraph.types import Command
 
 from langchain_core.messages import AIMessage, HumanMessage
 
@@ -64,6 +67,34 @@ async def test_onboarding_graph_invokes_without_error() -> None:
     )
     assert "messages" in result
     assert len(result["messages"]) > 0
+
+
+@pytest.mark.skipif(
+    not __import__("os").environ.get("OPENAI_API_KEY"),
+    reason="OPENAI_API_KEY not set; graph invoke requires LLM",
+)
+async def test_onboarding_graph_first_reply_is_welcoming() -> None:
+    """On first user message, assistant reply is a greeting and mentions steps or getting started."""
+    graph_with_checkpointer = builder.compile(checkpointer=InMemorySaver())
+    context = Context(
+        user_id="test-user-first-reply",
+        api_base_url="https://api.test.com",
+        customer_id="",
+    )
+    config = {"configurable": {"thread_id": "onboarding-first-reply-welcome"}}
+    result = await graph_with_checkpointer.ainvoke(
+        {"messages": [("user", "Hello")]},
+        config,
+        context=context,
+    )
+    assert "messages" in result
+    assert len(result["messages"]) > 0
+    last_msg = result["messages"][-1]
+    text = (getattr(last_msg, "content", None) or str(last_msg)).lower()
+    # First-turn hint asks for greeting, 6-step flow, and first piece of info
+    assert (
+        "step" in text or "hello" in text or "hi" in text or "welcome" in text or "start" in text or "help" in text
+    ), f"Expected first reply to be welcoming or mention steps, got: {text!r}"
 
 
 @pytest.mark.skipif(
@@ -586,9 +617,7 @@ async def test_complete_payment_mocked(mock_client_class) -> None:
 
 @patch("onboarding_agent.tools.httpx.AsyncClient")
 async def test_upload_kyc_document_mocked(mock_client_class) -> None:
-    """Test upload_kyc_document POSTs file then PUTs customer with kycIdProof and kycIdNumber."""
-    import base64
-
+    """Test upload_kyc_document reads file from file_path, POSTs then PUTs customer with kycIdProof and kycIdNumber."""
     upload_resp = _make_response(
         200,
         {
@@ -614,24 +643,342 @@ async def test_upload_kyc_document_mocked(mock_client_class) -> None:
         user_id="user-1",
         customer_id="cust-123",
     )
-    file_b64 = base64.b64encode(b"fake image content").decode("ascii")
-    result = await tools.upload_kyc_document.coroutine(
-        file_content_base64=file_b64,
-        filename="pass.jpg",
-        kyc_id_number="A12345678",
-        runtime=runtime,
+    with tempfile.NamedTemporaryFile(suffix=".jpg", delete=False) as f:
+        f.write(b"fake image content")
+        file_path = f.name
+    try:
+        result = await tools.upload_kyc_document.coroutine(
+            file_path=file_path,
+            filename="pass.jpg",
+            kyc_id_number="A12345678",
+            runtime=runtime,
+        )
+        assert "uploaded" in result.lower() and "customer" in result.lower()
+        mock_client.post.assert_called_once()
+        post_call = mock_client.post.call_args
+        assert "file-upload/single/file" in post_call[0][0]
+        assert post_call[1]["files"]["file"][0] == "pass.jpg"
+        assert post_call[1]["data"] == {"folder": "customer-onboarding", "fileType": "image"}
+        mock_client.put.assert_called_once()
+        put_call = mock_client.put.call_args
+        assert "/customers/cust-123" in put_call[0][0]
+        json_body = put_call[1]["json"]
+        assert json_body["kycIdProof"] == "https://s3.example.com/customer-onboarding/doc.jpg"
+        assert json_body["kycIdNumber"] == "A12345678"
+    finally:
+        Path(file_path).unlink(missing_ok=True)
+
+
+def _make_hitl_test_state_with_send_to_underwriting():
+    """State that ends with an AIMessage with a send_to_underwriting tool call (HITL tool)."""
+    return {
+        "messages": [
+            HumanMessage(content="Send my application to underwriting."),
+            AIMessage(
+                content="",
+                tool_calls=[
+                    {
+                        "id": "hitl-test-tc-1",
+                        "name": "send_to_underwriting",
+                        "args": {},
+                    },
+                ],
+            ),
+        ],
+    }
+
+
+@pytest.mark.anyio
+async def test_onboarding_graph_hitl_interrupt_and_resume_approve() -> None:
+    """With checkpointer and explicit HITL policy, a send_to_underwriting tool call triggers interrupt; resume with approve runs the tool."""
+    from langgraph.graph import END, START, StateGraph
+
+    from onboarding_agent import hitl
+    from onboarding_agent.graph import hitl_gate, route_after_hitl
+
+    with patch("httpx.AsyncClient") as mock_client_cls:
+        mock_client = AsyncMock()
+        mock_client_cls.return_value.__aenter__.return_value = mock_client
+        mock_client.post.return_value = AsyncMock(
+            status_code=200,
+            json=AsyncMock(return_value={"success": True, "message": "Application sent"}),
+        )
+        mock_client.post.return_value.raise_for_status = AsyncMock()
+        mock_client.get.return_value = AsyncMock(
+            status_code=200,
+            json=AsyncMock(return_value={"data": {"id": "cust-hitl-123", "status": "InProgress"}, "success": True}),
+        )
+        mock_client.get.return_value.raise_for_status = AsyncMock()
+
+        def _route_to_test_ends(state):
+            n = route_after_hitl(state)
+            return "end_model" if n == "call_model" else "end_execute"
+
+        hitl_builder = StateGraph(State, context_schema=Context)
+        hitl_builder.add_node("hitl_gate", hitl_gate)
+        hitl_builder.add_edge(START, "hitl_gate")
+        hitl_builder.add_conditional_edges("hitl_gate", _route_to_test_ends, ["end_execute", "end_model"])
+        hitl_builder.add_node("end_execute", lambda s: {})
+        hitl_builder.add_node("end_model", lambda s: {})
+        hitl_builder.add_edge("end_execute", END)
+        hitl_builder.add_edge("end_model", END)
+        graph_with_checkpointer = hitl_builder.compile(checkpointer=InMemorySaver())
+
+        config = {"configurable": {"thread_id": "onboarding-hitl-thread"}}
+        context = Context(
+            user_id="hitl-user",
+            api_base_url="https://api.test.com",
+            customer_id="cust-hitl-123",
+            hitl_tools=hitl.HITL_POLICY,
+        )
+        result = await graph_with_checkpointer.ainvoke(
+            _make_hitl_test_state_with_send_to_underwriting(),
+            config,
+            context=context,
+        )
+        assert "__interrupt__" in result
+        interrupt_value = result["__interrupt__"]
+        assert interrupt_value
+        payload = getattr(interrupt_value[0], "value", interrupt_value[0])
+        if isinstance(payload, list):
+            payload = payload[0].value if payload else {}
+        assert "action_requests" in payload
+        assert "review_configs" in payload
+        action_requests = payload["action_requests"]
+        review_configs = payload["review_configs"]
+        assert len(action_requests) >= 1
+        assert len(review_configs) >= 1
+        assert action_requests[0]["name"] == "send_to_underwriting"
+        assert "id" in action_requests[0]
+        assert "arguments" in action_requests[0]
+        assert "description" in action_requests[0]
+        assert review_configs[0]["action_name"] == "send_to_underwriting"
+        assert set(review_configs[0]["allowed_decisions"]) >= {"approve", "edit", "reject"}
+
+        result2 = await graph_with_checkpointer.ainvoke(
+            Command(resume=[{"type": "approve"}]),
+            config,
+            context=context,
+        )
+        assert "__interrupt__" not in result2 or not result2.get("__interrupt__")
+        messages = result2.get("messages") or []
+        tool_messages = [m for m in messages if getattr(m, "tool_call_id", None)]
+        assert any(
+            getattr(m, "tool_call_id", None) == "hitl-test-tc-1" for m in tool_messages
+        ), f"Expected ToolMessage for hitl-test-tc-1 in {messages}"
+
+
+@pytest.mark.anyio
+async def test_onboarding_graph_hitl_disabled_when_policy_empty() -> None:
+    """When context.hitl_tools={}, no interrupt; hitl_gate returns {} and routes to execute_tools path."""
+    from langgraph.graph import END, START, StateGraph
+
+    from onboarding_agent.graph import hitl_gate, route_after_hitl
+
+    def _route_to_test_ends(state):
+        n = route_after_hitl(state)
+        return "end_model" if n == "call_model" else "end_execute"
+
+    hitl_builder = StateGraph(State, context_schema=Context)
+    hitl_builder.add_node("hitl_gate", hitl_gate)
+    hitl_builder.add_edge(START, "hitl_gate")
+    hitl_builder.add_conditional_edges("hitl_gate", _route_to_test_ends, ["end_execute", "end_model"])
+    hitl_builder.add_node("end_execute", lambda s: {})
+    hitl_builder.add_node("end_model", lambda s: {})
+    hitl_builder.add_edge("end_execute", END)
+    hitl_builder.add_edge("end_model", END)
+    graph_with_checkpointer = hitl_builder.compile(checkpointer=InMemorySaver())
+
+    config = {"configurable": {"thread_id": "onboarding-hitl-disabled-thread"}}
+    context = Context(
+        user_id="hitl-user",
+        api_base_url="https://api.test.com",
+        customer_id="",
+        hitl_tools={},
     )
-    assert "uploaded" in result.lower() and "customer" in result.lower()
-    mock_client.post.assert_called_once()
-    post_call = mock_client.post.call_args
-    assert "file-upload/single/file" in post_call[0][0]
-    assert post_call[1]["files"]["file"][0] == "pass.jpg"
-    assert post_call[1]["data"] == {"folder": "customer-onboarding", "fileType": "image"}
-    mock_client.put.assert_called_once()
-    put_call = mock_client.put.call_args
-    assert "/customers/cust-123" in put_call[0][0]
-    json_body = put_call[1]["json"]
-    assert json_body["kycIdProof"] == "https://s3.example.com/customer-onboarding/doc.jpg"
-    assert json_body["kycIdNumber"] == "A12345678"
+    result = await graph_with_checkpointer.ainvoke(
+        _make_hitl_test_state_with_send_to_underwriting(),
+        config,
+        context=context,
+    )
+    assert "__interrupt__" not in result or not result.get("__interrupt__")
+
+
+@pytest.mark.anyio
+async def test_onboarding_graph_hitl_default_no_interrupt() -> None:
+    """When context.hitl_tools is None (default), no interrupt; hitl_gate returns {} and routes to execute_tools."""
+    from langgraph.graph import END, START, StateGraph
+
+    from onboarding_agent.graph import hitl_gate, route_after_hitl
+
+    def _route_to_test_ends(state):
+        n = route_after_hitl(state)
+        return "end_model" if n == "call_model" else "end_execute"
+
+    hitl_builder = StateGraph(State, context_schema=Context)
+    hitl_builder.add_node("hitl_gate", hitl_gate)
+    hitl_builder.add_edge(START, "hitl_gate")
+    hitl_builder.add_conditional_edges("hitl_gate", _route_to_test_ends, ["end_execute", "end_model"])
+    hitl_builder.add_node("end_execute", lambda s: {})
+    hitl_builder.add_node("end_model", lambda s: {})
+    hitl_builder.add_edge("end_execute", END)
+    hitl_builder.add_edge("end_model", END)
+    graph_with_checkpointer = hitl_builder.compile(checkpointer=InMemorySaver())
+
+    config = {"configurable": {"thread_id": "onboarding-hitl-default-no-interrupt-thread"}}
+    context = Context(
+        user_id="hitl-user",
+        api_base_url="https://api.test.com",
+        customer_id="",
+    )
+    result = await graph_with_checkpointer.ainvoke(
+        _make_hitl_test_state_with_send_to_underwriting(),
+        config,
+        context=context,
+    )
+    assert "__interrupt__" not in result or not result.get("__interrupt__")
+
+
+def _get_hitl_interrupt_payload(result: dict) -> dict:
+    """Extract the HITL interrupt payload from invoke result (handles list or single value)."""
+    interrupt_value = result.get("__interrupt__")
+    if not interrupt_value:
+        return {}
+    first = interrupt_value[0] if isinstance(interrupt_value, list) else interrupt_value
+    payload = getattr(first, "value", first)
+    if hasattr(payload, "value"):
+        payload = payload.value
+    if isinstance(payload, list) and payload:
+        payload = getattr(payload[0], "value", payload[0])
+    return payload if isinstance(payload, dict) else {}
+
+
+@pytest.mark.anyio
+async def test_onboarding_graph_hitl_interrupt_and_resume_reject() -> None:
+    """With checkpointer and explicit HITL policy, interrupt then resume with reject; ToolMessage has rejection, no tool executed."""
+    from langgraph.graph import END, START, StateGraph
+
+    from onboarding_agent import hitl
+    from onboarding_agent.graph import hitl_gate, route_after_hitl
+
+    def _route_to_test_ends(state):
+        n = route_after_hitl(state)
+        return "end_model" if n == "call_model" else "end_execute"
+
+    hitl_builder = StateGraph(State, context_schema=Context)
+    hitl_builder.add_node("hitl_gate", hitl_gate)
+    hitl_builder.add_edge(START, "hitl_gate")
+    hitl_builder.add_conditional_edges("hitl_gate", _route_to_test_ends, ["end_execute", "end_model"])
+    hitl_builder.add_node("end_execute", lambda s: {})
+    hitl_builder.add_node("end_model", lambda s: {})
+    hitl_builder.add_edge("end_execute", END)
+    hitl_builder.add_edge("end_model", END)
+    graph_with_checkpointer = hitl_builder.compile(checkpointer=InMemorySaver())
+
+    config = {"configurable": {"thread_id": "onboarding-hitl-reject-thread"}}
+    context = Context(
+        user_id="hitl-user",
+        api_base_url="https://api.test.com",
+        customer_id="",
+        hitl_tools=hitl.HITL_POLICY,
+    )
+    result = await graph_with_checkpointer.ainvoke(
+        _make_hitl_test_state_with_send_to_underwriting(),
+        config,
+        context=context,
+    )
+    payload = _get_hitl_interrupt_payload(result)
+    assert payload.get("action_requests"), "Expected interrupt with action_requests"
+    assert payload["action_requests"][0]["name"] == "send_to_underwriting"
+
+    result2 = await graph_with_checkpointer.ainvoke(
+        Command(resume=[{"type": "reject", "message": "Do not send yet."}]),
+        config,
+        context=context,
+    )
+    assert "__interrupt__" not in result2 or not result2.get("__interrupt__")
+    messages = result2.get("messages") or []
+    tool_messages = [m for m in messages if getattr(m, "tool_call_id", None)]
+    assert len(tool_messages) == 1
+    assert tool_messages[0].tool_call_id == "hitl-test-tc-1"
+    assert "rejected" in tool_messages[0].content.lower()
+    assert "Do not send yet" in tool_messages[0].content
+    # No successful tool execution (no API call); content is rejection feedback only
+    assert "Human rejected" in tool_messages[0].content
+
+
+@pytest.mark.anyio
+async def test_onboarding_graph_hitl_interrupt_and_resume_edit() -> None:
+    """With checkpointer and explicit HITL policy, interrupt then resume with edit; tool runs with edited args."""
+    from langgraph.graph import END, START, StateGraph
+
+    from onboarding_agent import hitl
+    from onboarding_agent.graph import hitl_gate, route_after_hitl
+
+    with patch("httpx.AsyncClient") as mock_client_cls:
+        mock_client = AsyncMock()
+        mock_client_cls.return_value.__aenter__.return_value = mock_client
+        mock_post_resp = MagicMock()
+        mock_post_resp.status_code = 200
+        mock_post_resp.json.return_value = {"success": True, "message": "Application sent to underwriting"}
+        mock_post_resp.raise_for_status = lambda: None
+        mock_client.post.return_value = mock_post_resp
+        mock_get_resp = MagicMock()
+        mock_get_resp.status_code = 200
+        mock_get_resp.json.return_value = {"data": {"id": "cust-hitl-edit-456", "status": "InProgress"}, "success": True}
+        mock_get_resp.raise_for_status = lambda: None
+        mock_client.get.return_value = mock_get_resp
+
+        def _route_to_test_ends(state):
+            n = route_after_hitl(state)
+            return "end_model" if n == "call_model" else "end_execute"
+
+        hitl_builder = StateGraph(State, context_schema=Context)
+        hitl_builder.add_node("hitl_gate", hitl_gate)
+        hitl_builder.add_edge(START, "hitl_gate")
+        hitl_builder.add_conditional_edges("hitl_gate", _route_to_test_ends, ["end_execute", "end_model"])
+        hitl_builder.add_node("end_execute", lambda s: {})
+        hitl_builder.add_node("end_model", lambda s: {})
+        hitl_builder.add_edge("end_execute", END)
+        hitl_builder.add_edge("end_model", END)
+        graph_with_checkpointer = hitl_builder.compile(checkpointer=InMemorySaver())
+
+        config = {"configurable": {"thread_id": "onboarding-hitl-edit-thread"}}
+        context = Context(
+            user_id="hitl-user",
+            api_base_url="https://api.test.com",
+            customer_id="cust-hitl-edit-456",
+            hitl_tools=hitl.HITL_POLICY,
+        )
+        result = await graph_with_checkpointer.ainvoke(
+            _make_hitl_test_state_with_send_to_underwriting(),
+            config,
+            context=context,
+        )
+        payload = _get_hitl_interrupt_payload(result)
+        assert payload.get("action_requests")
+        assert payload["action_requests"][0]["name"] == "send_to_underwriting"
+
+        result2 = await graph_with_checkpointer.ainvoke(
+            Command(
+                resume=[
+                    {
+                        "type": "edit",
+                        "edited_action": {"name": "send_to_underwriting", "args": {}},
+                    }
+                ]
+            ),
+            config,
+            context=context,
+        )
+        assert "__interrupt__" not in result2 or not result2.get("__interrupt__")
+        messages = result2.get("messages") or []
+        tool_messages = [m for m in messages if getattr(m, "tool_call_id", None)]
+        hitl_tool_msg = next(
+            (m for m in tool_messages if getattr(m, "tool_call_id", None) == "hitl-test-tc-1"),
+            None,
+        )
+        assert hitl_tool_msg is not None, f"Expected ToolMessage for hitl-test-tc-1 in {messages}"
+        assert "Application sent to underwriting" in (hitl_tool_msg.content or "") or "success" in (hitl_tool_msg.content or "").lower()
 
 

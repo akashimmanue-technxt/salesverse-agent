@@ -26,7 +26,7 @@ cp .env.example .env
 The defaults values for `model` are shown below:
 
 ```yaml
-model: anthropic/claude-3-5-sonnet-20240620
+model: anthropic/claude-haiku-4-5-20251001
 ```
 
 Follow the instructions below to get set up, or pick one of the additional options.
@@ -67,7 +67,7 @@ This chat bot reads from your memory graph's `Store` to easily list extracted me
 
 ## Memory (onboarding agent)
 
-The **onboarding agent** graph uses LangGraph memory so conversations can span multiple turns and, optionally, reuse data across sessions.
+The **onboarding agent** graph uses LangGraph memory so conversations can span multiple turns and, optionally, reuse data across sessions. Customer stepper flow (steps, APIs, payloads): see [BACKEND_CUSTOMER_SCHEMA](src/onboarding_agent/BACKEND_CUSTOMER_SCHEMA.md) and the Customer Stepper Flow Doc plan.
 
 - **LangGraph API / `langgraph dev`:** When you run via LangGraph API or `langgraph dev`, persistence is provided automatically by the platform. The graph must not be compiled with a custom checkpointer in its definition; the platform attaches one for you.
 - **Short-term memory (checkpointer):** When running standalone or in tests, compile the graph with a checkpointer (e.g. `InMemorySaver()`) so conversation state is persisted per thread. Callers must pass a config that includes `thread_id` under `configurable`, for example: `{"configurable": {"thread_id": "your-thread-id"}}`. Without this, each invoke is effectively a new conversation.
@@ -87,6 +87,15 @@ The **onboarding agent** graph uses LangGraph memory so conversations can span m
   For a long-running server, run the server inside the `with` block. The default `graph` export remains without a checkpointer for use with `langgraph dev`; use `mongodb_checkpointer()` only when running standalone or outside the LangGraph platform.
 - **Long-term memory (store):** When the graph is run with a runtime that provides a store (e.g. LangGraph CLI with `langgraph.json` store config), the onboarding agent can read user-scoped data from the store. It uses the namespace `("onboarding", user_id)` and injects relevant prior onboarding context into the system prompt via semantic search over the last user message. Writing to the store (e.g. saving onboarding progress or preferences) can be added via tools or nodes that call `store.put(namespace, key, value)` with the same namespace.
 - **Image generation:** The `generate_image` tool is always available regardless of whether a customer exists. Users can ask for images, illustrations, or diagrams at any time. Requires `OPENAI_API_KEY` in the environment.
+
+### Context engineering (onboarding agent)
+
+The onboarding agent uses context engineering to keep the flow clear and user-friendly:
+
+- **Model context:** The system prompt includes a supportive intro, response guidelines (one main action per message, confirm before next step), and step-by-step instructions. When there are messages, a conversation-context block reminds the model to reuse already-provided details and to state progress and ask only for what is still needed. On the first user message, a first-turn hint asks the model to greet the user, briefly explain the 6-step flow, and ask for the first piece of information.
+- **Tool context:** Tools return errors in a consistent shape: `Error: ... Tell the user: ...` when a user-facing phrase is provided, so the LLM can relay a clear, supportive message instead of raw error text.
+- **Life-cycle context:** When a message or token trigger is configured, the graph summarizes older messages and replaces them in state (persistent). The summary prompt instructs the summarizer to preserve current step, customer created or not, key fields collected, and last user intent.
+- **Optional store writes:** You can add store writes at milestones (e.g. after `create_customer` or when moving to step 2) with the same namespace `("onboarding", user_id)` so returning users see “last time you were on Step X” and the model can offer to continue from there.
 
 See [Add memory](https://docs.langchain.com/langgraph/add-memory) (short-term and long-term memory, manage checkpoints) for details. For nested or multi-agent graphs, see [Subgraphs](https://docs.langchain.com/langgraph/use-subgraphs).
 
@@ -108,6 +117,27 @@ See [Persistence](https://docs.langchain.com/langgraph/persistence) (threads, ch
 
 - **Streaming:** Use `graph.stream(inputs, config, stream_mode="updates")` or `graph.astream(...)` to get state deltas after each step, or `stream_mode="messages"` for token-by-token LLM output. See [Streaming](https://docs.langchain.com/langgraph/streaming) for modes (`values`, `updates`, `messages`, `custom`, `debug`).
 - **Interrupts:** For human-in-the-loop (approval, review-and-edit, tool-call approval), use `interrupt()` in a node and resume with `Command(resume=...)`; a checkpointer and `thread_id` in config are required. See [Interrupts](https://docs.langchain.com/langgraph/interrupts).
+
+### Human-in-the-loop (HITL) for onboarding
+
+HITL is **disabled by default** (no tools require approval; the flow runs without pausing). To enable approval for specific tools, set `context.hitl_tools` to a non-empty dict (see below). When HITL is enabled and the graph is compiled with a **checkpointer**, the configured tool calls (e.g. `send_preview_email`, `send_to_underwriting`, `proceed_to_payment`, `send_payment_link_email`, `complete_payment`) **pause execution** before running. The result of `invoke` or `stream` will include **`__interrupt__`** with a payload describing the actions awaiting approval.
+
+**Client contract:**
+
+1. **Run until interrupt:** Invoke the graph with your input and a config that includes `thread_id` (e.g. `{"configurable": {"thread_id": "your-thread-id"}}`). Pass `context=Context(...)` (or put it in config) so the graph has user_id, api_base_url, etc.
+2. **Check for interrupt:** If the result contains `__interrupt__`, the graph has paused. The value is a list of interrupt objects; the one you care about has a `value` dict with:
+   - **`action_requests`:** list of `{ "id", "name", "arguments", "description" }` (one per tool call requiring approval).
+   - **`review_configs`:** list of `{ "action_name", "allowed_decisions" }` (e.g. `["approve", "edit", "reject"]`).
+3. **Resume with decisions:** Call the graph again with the **same** `thread_id` and **`Command(resume=decisions)`** as the input. `decisions` must be a **list**, one entry per action in `action_requests`, in the **same order**:
+   - **Approve:** `{ "type": "approve" }` — run the tool as-is.
+   - **Edit:** `{ "type": "edit", "edited_action": { "name": "tool_name", "args": { ... } } }` — run the tool with the given name and args (usually same name, modified args).
+   - **Reject:** `{ "type": "reject", "message": "Optional feedback for the agent." }` — do not run the tool; the message is added to the conversation so the model can adjust.
+
+   Each decision may be sent as either a string (e.g. `"approve"`) or an object (e.g. `{"type": "approve"}`); both formats are accepted.
+
+Example (single action): after receiving `__interrupt__` with one `action_request` for `send_to_underwriting`, resume with `graph.invoke(Command(resume=[{"type": "approve"}]), config=config)`.
+
+**Enabling HITL:** HITL is off by default. Set `context.hitl_tools` to a non-empty dict to enable approval for specific tools: map tool names to `True` (all decisions) or `{"allowed_decisions": ["approve", "reject"], "description": "..."}` to allow only certain decisions or override the description. Use `hitl.HITL_POLICY` from `onboarding_agent.hitl` for the default set of tools that require approval. **Disabling HITL:** Use default `Context()` or set `context.hitl_tools = {}` so no tool requires approval.
 
 ### Time-travel
 
@@ -131,5 +161,5 @@ We use [LangSmith's @unit decorator](https://docs.smith.langchain.com/how_to_gui
 
 1. Customize memory content: we've defined a simple memory structure `content: str, context: str` for each memory, but you could structure them in other ways.
 2. Provide additional tools: the bot will be more useful if you connect it to other functions.
-3. Select a different model: We default to anthropic/claude-3-5-sonnet-20240620. You can select a compatible chat model using provider/model-name via configuration. Example: openai/gpt-4.
+3. Select a different model: We default to anthropic/claude-haiku-4-5-20251001. You can select a compatible chat model using provider/model-name via configuration. Example: openai/gpt-4.
 4. Customize the prompts: We provide a default prompt in the [prompts.py](src/memory_agent/prompts.py) file. You can easily update this via configuration.

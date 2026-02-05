@@ -16,10 +16,10 @@ class Context:
     """The ID of the user in the conversation."""
 
     model: Annotated[str, {"__template_metadata__": {"kind": "llm"}}] = field(
-        default="openai/gpt-4o-mini",
+        default="anthropic/claude-haiku-4-5-20251001",
         metadata={
             "description": "The name of the language model to use for the agent. "
-            "Should be in the form: provider/model-name."
+            "Should be in the form: provider/model-name. Default is Claude Haiku 4.5 (multimodal, tool use); set ANTHROPIC_API_KEY in env."
         },
     )
 
@@ -52,8 +52,15 @@ class Context:
     summarization_keep_messages: int = 20
     """Number of recent messages to keep after summarization. Set via SUMMARIZATION_KEEP_MESSAGES env."""
 
-    summarization_model: str | None = "openai/gpt-4o-mini"
+    summarization_model: str | None = "anthropic/claude-haiku-4-5-20251001"
     """Model for the summarizer LLM call; if None, use the main model. Set via SUMMARIZATION_MODEL env."""
+
+    accept_language: str = ""
+    """Optional Accept-Language header for API requests (e.g. en, ms). Set via ACCEPT_LANGUAGE env."""
+
+    hitl_tools: dict[str, bool | dict] | None = None
+    """Optional HITL policy: map tool name to True (all decisions) or dict with allowed_decisions, description.
+    When None or {}, HITL is disabled (no tools require approval; flow is non-blocking). Set to a non-empty dict to enable HITL for specific tools (see hitl.py)."""
 
     def __post_init__(self):
         """Fetch env vars for attributes that were not passed as args."""
@@ -114,6 +121,12 @@ class Context:
                 env_val = os.environ.get("SUMMARIZATION_MODEL")
                 if env_val is not None:
                     setattr(self, "summarization_model", env_val or None)
+                continue
+
+            if f.name == "accept_language":
+                env_val = os.environ.get("ACCEPT_LANGUAGE", "")
+                if env_val is not None:
+                    setattr(self, "accept_language", (env_val or "").strip())
                 continue
 
             setattr(self, f.name, os.environ.get(f.name.upper(), f.default))

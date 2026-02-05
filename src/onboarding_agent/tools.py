@@ -20,6 +20,13 @@ from onboarding_agent.prompts import KYC_UPLOAD_SUCCESS_NOTE
 logger = logging.getLogger(__name__)
 
 
+def _user_facing_error(msg: str, tell_user: str | None = None) -> str:
+    """Return a tool error string; optionally include a phrase for the LLM to tell the user."""
+    if tell_user:
+        return f"Error: {msg} Tell the user: {tell_user}"
+    return f"Error: {msg}"
+
+
 def _sanitize_base64(s: str) -> str:
     """Extract and clean base64 payload for decoding. Handles data URLs, trailing garbage, and missing padding."""
     if ";base64," in s:
@@ -36,9 +43,40 @@ def _sanitize_base64(s: str) -> str:
     return s
 
 
+async def _fetch_customer(
+    api_base_url: str, customer_id: str, headers: dict[str, str]
+) -> tuple[dict | None, str]:
+    """GET customer; return (customer_dict, '') or (None, user_facing_error_string)."""
+    url = f"{api_base_url.rstrip('/')}/customers/{customer_id}"
+    try:
+        async with httpx.AsyncClient() as client:
+            resp = await client.get(url, headers=headers, timeout=30.0)
+            resp.raise_for_status()
+            data = resp.json()
+    except httpx.HTTPStatusError as e:
+        return (
+            None,
+            _user_facing_error(
+                f"API {e.response.status_code}: {e.response.text}",
+                "We couldn't load the application; please try again.",
+            ),
+        )
+    except Exception as e:
+        return (
+            None,
+            _user_facing_error(
+                f"Fetch failed: {e!s}",
+                "Something went wrong; please try again.",
+            ),
+        )
+    customer = data.get("data", data) if isinstance(data, dict) else {}
+    return (customer, "")
+
+
 def _api_headers(
     api_key: str,
     user_id: str,
+    accept_language: str | None = None,
 ) -> dict[str, str]:
     """Build shared headers for Salesverse API (get_customer, get_customer_products, create_customer, update_customer)."""
     headers = {
@@ -49,6 +87,8 @@ def _api_headers(
         headers["Authorization"] = f"Bearer {api_key}"
     if user_id:
         headers["currentuser"] = json.dumps({"id": user_id})
+    if accept_language and (accept_language := accept_language.strip()):
+        headers["Accept-Language"] = accept_language
     return headers
 
 
@@ -67,22 +107,37 @@ async def get_customer(
     user_id = ctx.user_id
     customer_id = ctx.customer_id
     if not api_base_url:
-        return "Error: API base URL is not configured. Set API_BASE_URL."
+        return _user_facing_error(
+            "API base URL is not configured. Set API_BASE_URL.",
+            "We're having a configuration issue; please try again later or contact support.",
+        )
     if not customer_id:
-        return "Error: Customer ID is not configured. Set CUSTOMER_ID."
+        return _user_facing_error(
+            "Customer ID is not configured. Set CUSTOMER_ID.",
+            "We couldn't find your application; please start from the beginning or contact support.",
+        )
     if not api_key:
-        return "Error: API key is not configured. Set API_KEY."
+        return _user_facing_error(
+            "API key is not configured. Set API_KEY.",
+            "We're having a configuration issue; please try again later or contact support.",
+        )
     url = f"{api_base_url.rstrip('/')}/customers/{customer_id}"
-    headers = _api_headers(api_key, user_id)
+    headers = _api_headers(api_key, user_id, getattr(ctx, "accept_language", "") or "")
     try:
         async with httpx.AsyncClient() as client:
             resp = await client.get(url, headers=headers, timeout=30.0)
             resp.raise_for_status()
             return json.dumps(resp.json())
     except httpx.HTTPStatusError as e:
-        return f"API error {e.response.status_code}: {e.response.text}"
+        return _user_facing_error(
+            f"API error {e.response.status_code}: {e.response.text}",
+            "Something went wrong loading your details; please try again in a moment.",
+        )
     except Exception as e:
-        return f"Error fetching customer: {e!s}"
+        return _user_facing_error(
+            f"Fetching customer failed: {e!s}",
+            "Something went wrong; please try again.",
+        )
 
 
 @tool
@@ -117,9 +172,15 @@ async def get_customer_products(
     api_key = ctx.api_key
     user_id = ctx.user_id
     if not api_base_url:
-        return "Error: API base URL is not configured. Set API_BASE_URL."
+        return _user_facing_error(
+            "API base URL is not configured. Set API_BASE_URL.",
+            "We're having a configuration issue; please try again later or contact support.",
+        )
     if not api_key:
-        return "Error: API key is not configured. Set API_KEY."
+        return _user_facing_error(
+            "API key is not configured. Set API_KEY.",
+            "We're having a configuration issue; please try again later or contact support.",
+        )
     q: dict[str, str | int] = {"page": page, "limit": limit}
     if gender is not None and str(gender).strip():
         q["gender"] = str(gender).strip()
@@ -132,7 +193,7 @@ async def get_customer_products(
     if risk_profile is not None and str(risk_profile).strip():
         q["riskProfile"] = str(risk_profile).strip()
     url = f"{api_base_url.rstrip('/')}/customer-products?{urlencode(q)}"
-    headers = _api_headers(api_key, user_id)
+    headers = _api_headers(api_key, user_id, getattr(ctx, "accept_language", "") or "")
     try:
         async with httpx.AsyncClient() as client:
             resp = await client.get(url, headers=headers, timeout=30.0)
@@ -141,9 +202,15 @@ async def get_customer_products(
             logger.info("Customer products: %s", result)
             return result
     except httpx.HTTPStatusError as e:
-        return f"API error {e.response.status_code}: {e.response.text}"
+        return _user_facing_error(
+            f"API error {e.response.status_code}: {e.response.text}",
+            "Something went wrong loading plans; please try again in a moment.",
+        )
     except Exception as e:
-        return f"Error fetching customer products: {e!s}"
+        return _user_facing_error(
+            f"Fetching customer products failed: {e!s}",
+            "Something went wrong; please try again.",
+        )
 
 
 @tool
@@ -205,14 +272,23 @@ async def create_customer(
     api_key = ctx.api_key
     user_id = ctx.user_id
     if not api_base_url:
-        return "Error: API base URL is not configured. Set API_BASE_URL."
+        return _user_facing_error(
+            "API base URL is not configured. Set API_BASE_URL.",
+            "We're having a configuration issue; please try again later or contact support.",
+        )
     if not api_key:
-        return "Error: API key is not configured. Set API_KEY."
+        return _user_facing_error(
+            "API key is not configured. Set API_KEY.",
+            "We're having a configuration issue; please try again later or contact support.",
+        )
     mobile_number = (mobile_number or "").replace(" ", "").strip()
     if not mobile_number:
-        return "Error: mobile_number is required and cannot be empty."
+        return _user_facing_error(
+            "mobile_number is required and cannot be empty.",
+            "Please provide a valid mobile number so we can create your application.",
+        )
     url = f"{api_base_url.rstrip('/')}/customers"
-    headers = _api_headers(api_key, user_id)
+    headers = _api_headers(api_key, user_id, getattr(ctx, "accept_language", "") or "")
     body: dict[str, Any] = {
         "fullName": full_name,
         "emailId": email_id,
@@ -256,9 +332,15 @@ async def create_customer(
             logger.info("Create customer response: %s", result)
             return result
     except httpx.HTTPStatusError as e:
-        return f"API error {e.response.status_code}: {e.response.text}"
+        return _user_facing_error(
+            f"API error {e.response.status_code}: {e.response.text}",
+            "We couldn't save your details right now; please check the information and try again.",
+        )
     except Exception as e:
-        return f"Error creating customer: {e!s}"
+        return _user_facing_error(
+            f"Creating customer failed: {e!s}",
+            "Something went wrong; please try again.",
+        )
 
 
 @tool
@@ -399,13 +481,22 @@ async def update_customer(
     user_id = ctx.user_id
     customer_id = (ctx.customer_id or "").strip()
     if not api_base_url:
-        return "Error: API base URL is not configured. Set API_BASE_URL."
+        return _user_facing_error(
+            "API base URL is not configured. Set API_BASE_URL.",
+            "We're having a configuration issue; please try again later or contact support.",
+        )
     if not api_key:
-        return "Error: API key is not configured. Set API_KEY."
+        return _user_facing_error(
+            "API key is not configured. Set API_KEY.",
+            "We're having a configuration issue; please try again later or contact support.",
+        )
     if not customer_id:
-        return "Error: Customer ID is not configured. Set CUSTOMER_ID to update a customer."
+        return _user_facing_error(
+            "Customer ID is not configured. Set CUSTOMER_ID to update a customer.",
+            "We couldn't find your application; please start from the beginning or contact support.",
+        )
     url = f"{api_base_url.rstrip('/')}/customers/{customer_id}"
-    headers = _api_headers(api_key, user_id)
+    headers = _api_headers(api_key, user_id, getattr(ctx, "accept_language", "") or "")
     body: dict[str, Any] = {}
     if full_name is not None:
         body["fullName"] = full_name
@@ -452,11 +543,17 @@ async def update_customer(
     if product_with_plan is not None:
         product_with_plan = product_with_plan.strip()
         if not product_with_plan:
-            return "Error: product_with_plan cannot be empty when provided."
+            return _user_facing_error(
+                "product_with_plan cannot be empty when provided.",
+                "Please select a plan to continue.",
+            )
         try:
             body["productWithPlan"] = json.loads(product_with_plan)
         except json.JSONDecodeError as e:
-            return f"Error: product_with_plan must be valid JSON. {e!s}"
+            return _user_facing_error(
+                f"product_with_plan must be valid JSON. {e!s}",
+                "There was a problem with the plan data; please try selecting again.",
+            )
     if policy_term is not None:
         body["policyTerm"] = policy_term
     if premium_paying_terms_in_year is not None:
@@ -522,18 +619,27 @@ async def update_customer(
     if nominees is not None:
         nominees = nominees.strip()
         if not nominees:
-            return "Error: nominees cannot be empty when provided."
+            return _user_facing_error(
+                "nominees cannot be empty when provided.",
+                "Please provide at least one nominee.",
+            )
         try:
             body["nominees"] = json.loads(nominees)
         except json.JSONDecodeError as e:
-            return f"Error: nominees must be valid JSON array. {e!s}"
+            return _user_facing_error(
+                f"nominees must be valid JSON array. {e!s}",
+                "There was a problem with the nominee details; please check the format and try again.",
+            )
     if residential_address is not None:
         residential_address = residential_address.strip()
         if residential_address:
             try:
                 body["residentialAddress"] = json.loads(residential_address)
             except json.JSONDecodeError as e:
-                return f"Error: residential_address must be valid JSON. {e!s}"
+                return _user_facing_error(
+                    f"residential_address must be valid JSON. {e!s}",
+                    "There was a problem with the address details; please try again.",
+                )
     if accepted_terms_and_conditions is not None:
         body["acceptedTermsAndConditions"] = accepted_terms_and_conditions
     if e_signature is not None:
@@ -559,7 +665,10 @@ async def update_customer(
     if preview_sent_date is not None:
         body["previewSentDate"] = preview_sent_date
     if not body:
-        return "Error: Provide at least one field to update."
+        return _user_facing_error(
+            "Provide at least one field to update.",
+            "Please provide the information you want to update.",
+        )
     try:
         async with httpx.AsyncClient() as client:
             resp = await client.put(
@@ -570,9 +679,15 @@ async def update_customer(
             logger.info("Update customer response: %s", result)
             return result
     except httpx.HTTPStatusError as e:
-        return f"API error {e.response.status_code}: {e.response.text}"
+        return _user_facing_error(
+            f"API error {e.response.status_code}: {e.response.text}",
+            "We couldn't save your updates right now; please try again.",
+        )
     except Exception as e:
-        return f"Error updating customer: {e!s}"
+        return _user_facing_error(
+            f"Updating customer failed: {e!s}",
+            "Something went wrong; please try again.",
+        )
 
 
 def _mime_type_from_filename(filename: str) -> str:
@@ -609,6 +724,7 @@ async def upload_kyc_file(
     file_content_base64: str,
     filename: str,
     kyc_id_number: str | None = None,
+    accept_language: str = "",
 ) -> str:
     """Upload a KYC file to the backend and update the customer with the document URL.
 
@@ -619,7 +735,10 @@ async def upload_kyc_file(
     try:
         content_bytes = base64.b64decode(_sanitize_base64(file_content_base64), validate=True)
     except Exception as e:
-        return f"Error: invalid base64 file content: {e!s}"
+        return _user_facing_error(
+            f"invalid base64 file content: {e!s}",
+            "The document could not be read; please try uploading again or use another format.",
+        )
     mime_type = _mime_type_from_filename(filename)
     upload_url = f"{api_base_url.rstrip('/')}/file-upload/single/file"
     upload_headers = _upload_headers(api_key, user_id)
@@ -635,16 +754,28 @@ async def upload_kyc_file(
             resp.raise_for_status()
             data = resp.json()
     except httpx.HTTPStatusError as e:
-        return f"API error uploading file: {e.response.status_code}: {e.response.text}"
+        return _user_facing_error(
+            f"API error uploading file: {e.response.status_code}: {e.response.text}",
+            "We couldn't upload the document right now; please try again in a moment.",
+        )
     except Exception as e:
-        return f"Error uploading file: {e!s}"
+        return _user_facing_error(
+            f"Uploading file failed: {e!s}",
+            "Something went wrong uploading your document; please try again.",
+        )
     if not data.get("success") or not isinstance(data.get("data"), dict):
-        return "Error: upload response missing success or data."
+        return _user_facing_error(
+            "upload response missing success or data.",
+            "We couldn't process the upload; please try again.",
+        )
     file_url = data["data"].get("fileUrl")
     if not file_url:
-        return "Error: upload response missing data.fileUrl."
+        return _user_facing_error(
+            "upload response missing data.fileUrl.",
+            "We couldn't process the upload; please try again.",
+        )
     put_url = f"{api_base_url.rstrip('/')}/customers/{customer_id}"
-    put_headers = _api_headers(api_key, user_id)
+    put_headers = _api_headers(api_key, user_id, accept_language or None)
     body: dict[str, Any] = {"kycIdProof": file_url}
     if kyc_id_number is not None and (kyc_id_number or "").strip():
         body["kycIdNumber"] = kyc_id_number.strip()
@@ -667,8 +798,8 @@ async def upload_kyc_file(
 
 @tool
 async def upload_kyc_document(
-    file_content_base64: str,
-    filename: str,
+    file_path: str,
+    filename: str | None = None,
     kyc_id_number: str | None = None,
     *,
     runtime: ToolRuntime[Context],
@@ -678,23 +809,47 @@ async def upload_kyc_document(
     Use only after a customer has been created (create_customer). Use when the user provides or uploads a Passport or IC image. Uploads the file to the backend,
     then updates the current customer with kycIdProof (file URL) and optionally kycIdNumber.
     The customer ID comes from config; do not ask the user for it.
+    Use the file_path provided in the system message when the user has attached an image.
 
     Args:
-        file_content_base64: Base64-encoded file content (e.g. from a chat attachment).
-        filename: Original filename (e.g. pass.jpg) for multipart and MIME type.
+        file_path: Path to the image file (e.g. the path provided in the system message for the user's attachment).
+        filename: Optional; original filename for multipart and MIME type. Defaults to the basename of file_path.
         kyc_id_number: Optional IC or passport number to save with the customer.
     """
+    if not os.path.isfile(file_path):
+        return _user_facing_error(
+            f"file_path does not exist or is not a file: {file_path!r}",
+            "We couldn't find the document; please attach your Passport or IC image again.",
+        )
+    filename = (filename or os.path.basename(file_path)).strip() or "document.jpg"
+    try:
+        content_bytes = open(file_path, "rb").read()
+    except OSError as e:
+        return _user_facing_error(
+            f"could not read file at {file_path!r}: {e!s}",
+            "We couldn't read the document; please try attaching it again.",
+        )
+    file_content_base64 = base64.b64encode(content_bytes).decode("ascii")
     ctx = runtime.context
     api_base_url = (ctx.api_base_url or "").strip()
     api_key = ctx.api_key or ""
     user_id = ctx.user_id or ""
     customer_id = (ctx.customer_id or "").strip()
     if not api_base_url:
-        return "Error: API base URL is not configured. Set API_BASE_URL."
+        return _user_facing_error(
+            "API base URL is not configured. Set API_BASE_URL.",
+            "We're having a configuration issue; please try again later or contact support.",
+        )
     if not api_key:
-        return "Error: API key is not configured. Set API_KEY."
+        return _user_facing_error(
+            "API key is not configured. Set API_KEY.",
+            "We're having a configuration issue; please try again later or contact support.",
+        )
     if not customer_id:
-        return "Error: Customer ID is not configured. Set CUSTOMER_ID to upload a KYC document."
+        return _user_facing_error(
+            "Customer ID is not configured. Set CUSTOMER_ID to upload a KYC document.",
+            "We need to create your application first; please provide your details so we can do that, then you can upload your document.",
+        )
     return await upload_kyc_file(
         api_base_url,
         api_key,
@@ -703,6 +858,7 @@ async def upload_kyc_document(
         file_content_base64,
         filename,
         kyc_id_number,
+        getattr(ctx, "accept_language", "") or "",
     )
 
 
@@ -729,12 +885,21 @@ async def send_preview_email(
     customer_id = (ctx.customer_id or "").strip()
     app_origin = (getattr(ctx, "app_origin", None) or "").strip()
     if not api_base_url:
-        return "Error: API base URL is not configured. Set API_BASE_URL."
+        return _user_facing_error(
+            "API base URL is not configured. Set API_BASE_URL.",
+            "We're having a configuration issue; please try again later or contact support.",
+        )
     if not api_key:
-        return "Error: API key is not configured. Set API_KEY."
+        return _user_facing_error(
+            "API key is not configured. Set API_KEY.",
+            "We're having a configuration issue; please try again later or contact support.",
+        )
     if not customer_id:
-        return "Error: Customer ID is not configured. Set CUSTOMER_ID to send preview email."
-    headers = _api_headers(api_key, user_id)
+        return _user_facing_error(
+            "Customer ID is not configured. Set CUSTOMER_ID to send preview email.",
+            "We couldn't find your application; please complete the earlier steps first.",
+        )
+    headers = _api_headers(api_key, user_id, getattr(ctx, "accept_language", "") or "")
     get_url = f"{api_base_url.rstrip('/')}/customers/{customer_id}"
     try:
         async with httpx.AsyncClient() as client:
@@ -742,9 +907,15 @@ async def send_preview_email(
             resp.raise_for_status()
             data = resp.json()
     except httpx.HTTPStatusError as e:
-        return f"API error fetching customer: {e.response.status_code}: {e.response.text}"
+        return _user_facing_error(
+            f"API error fetching customer: {e.response.status_code}: {e.response.text}",
+            "We couldn't load your details to send the preview; please try again.",
+        )
     except Exception as e:
-        return f"Error fetching customer: {e!s}"
+        return _user_facing_error(
+            f"Fetching customer failed: {e!s}",
+            "Something went wrong; please try again.",
+        )
     if isinstance(data, dict) and "data" in data:
         customer = data["data"]
     else:
@@ -754,7 +925,10 @@ async def send_preview_email(
     mobile = customer.get("mobileNumber") or customer.get("mobileNumber") or ""
     if not profile_url or not profile_url.strip():
         if not app_origin:
-            return "Error: app_origin (APP_ORIGIN) is not set; required to build profile URL for preview."
+            return _user_facing_error(
+                "app_origin (APP_ORIGIN) is not set; required to build profile URL for preview.",
+                "We can't send the preview link right now; please try again later or contact support.",
+            )
         profile_url = f"{app_origin.rstrip('/')}/customer/policy/{customer_id}/preview"
     else:
         profile_url = profile_url.strip()
@@ -773,9 +947,15 @@ async def send_preview_email(
             )
             preview_resp.raise_for_status()
     except httpx.HTTPStatusError as e:
-        return f"API error sending preview email: {e.response.status_code}: {e.response.text}"
+        return _user_facing_error(
+            f"API error sending preview email: {e.response.status_code}: {e.response.text}",
+            "We couldn't send the preview email right now; please try again in a moment.",
+        )
     except Exception as e:
-        return f"Error sending preview email: {e!s}"
+        return _user_facing_error(
+            f"Sending preview email failed: {e!s}",
+            "Something went wrong; please try again.",
+        )
     now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
     put_url = f"{api_base_url.rstrip('/')}/customers/{customer_id}"
     put_body = {"isPreviewSent": True, "previewSentDate": now_iso}
@@ -786,9 +966,15 @@ async def send_preview_email(
             )
             put_resp.raise_for_status()
     except httpx.HTTPStatusError as e:
-        return f"Preview email sent but API error updating customer: {e.response.status_code}: {e.response.text}"
+        return _user_facing_error(
+            f"Preview email sent but API error updating customer: {e.response.status_code}: {e.response.text}",
+            "The preview email was sent but we couldn't update your record; please try again or contact support.",
+        )
     except Exception as e:
-        return f"Preview email sent but error updating customer: {e!s}"
+        return _user_facing_error(
+            f"Preview email sent but error updating customer: {e!s}",
+            "The preview email was sent but something went wrong; please try again.",
+        )
     return "Policy preview email sent to the customer and customer record updated with isPreviewSent and previewSentDate."
 
 
@@ -799,13 +985,17 @@ async def _upload_signature_file(
     customer_id: str,
     file_content_base64: str,
     filename: str,
+    accept_language: str = "",
 ) -> str:
     """Upload signature image and update customer with eSignature, eSignatureDate, acceptedTermsAndConditions."""
     filename = (filename or "signature.png").strip()
     try:
         content_bytes = base64.b64decode(_sanitize_base64(file_content_base64), validate=True)
     except Exception as e:
-        return f"Error: invalid base64 file content: {e!s}"
+        return _user_facing_error(
+            f"invalid base64 file content: {e!s}",
+            "The signature image could not be read; please try uploading again.",
+        )
     mime_type = _mime_type_from_filename(filename)
     upload_url = f"{api_base_url.rstrip('/')}/file-upload/single/file"
     upload_headers = _upload_headers(api_key, user_id)
@@ -821,16 +1011,28 @@ async def _upload_signature_file(
             resp.raise_for_status()
             data = resp.json()
     except httpx.HTTPStatusError as e:
-        return f"API error uploading file: {e.response.status_code}: {e.response.text}"
+        return _user_facing_error(
+            f"API error uploading file: {e.response.status_code}: {e.response.text}",
+            "We couldn't upload the signature right now; please try again in a moment.",
+        )
     except Exception as e:
-        return f"Error uploading file: {e!s}"
+        return _user_facing_error(
+            f"Uploading file failed: {e!s}",
+            "Something went wrong uploading your signature; please try again.",
+        )
     if not data.get("success") or not isinstance(data.get("data"), dict):
-        return "Error: upload response missing success or data."
+        return _user_facing_error(
+            "upload response missing success or data.",
+            "We couldn't process the signature upload; please try again.",
+        )
     file_url = data["data"].get("fileUrl")
     if not file_url:
-        return "Error: upload response missing data.fileUrl."
+        return _user_facing_error(
+            "upload response missing data.fileUrl.",
+            "We couldn't process the signature upload; please try again.",
+        )
     put_url = f"{api_base_url.rstrip('/')}/customers/{customer_id}"
-    put_headers = _api_headers(api_key, user_id)
+    put_headers = _api_headers(api_key, user_id, accept_language or "")
     now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
     body: dict[str, Any] = {
         "eSignature": file_url,
@@ -845,16 +1047,22 @@ async def _upload_signature_file(
             put_resp.raise_for_status()
             logger.info("Signature uploaded and customer updated: %s", file_url)
     except httpx.HTTPStatusError as e:
-        return f"File uploaded but API error updating customer: {e.response.status_code}: {e.response.text}"
+        return _user_facing_error(
+            f"File uploaded but API error updating customer: {e.response.status_code}: {e.response.text}",
+            "Your signature was uploaded but we couldn't save it; please try again.",
+        )
     except Exception as e:
-        return f"File uploaded but error updating customer: {e!s}"
+        return _user_facing_error(
+            f"File uploaded but error updating customer: {e!s}",
+            "Your signature was uploaded but something went wrong; please try again.",
+        )
     return "E-signature uploaded and customer updated with eSignature, eSignatureDate, and acceptedTermsAndConditions."
 
 
 @tool
 async def upload_signature(
-    file_content_base64: str,
-    filename: str,
+    file_path: str,
+    filename: str | None = None,
     *,
     runtime: ToolRuntime[Context],
 ) -> str:
@@ -863,22 +1071,46 @@ async def upload_signature(
     Use when the user provides a signature image (e.g. attachment). Requires customer_id.
     Uploads to customer-signatures folder, then updates customer with eSignature (URL),
     eSignatureDate (now), and acceptedTermsAndConditions (true).
+    Use the file_path provided in the system message when the user has attached an image.
 
     Args:
-        file_content_base64: Base64-encoded image content.
-        filename: Filename (e.g. signature.png).
+        file_path: Path to the image file (e.g. the path provided in the system message for the user's attachment).
+        filename: Optional; filename for multipart and MIME type. Defaults to the basename of file_path.
     """
+    if not os.path.isfile(file_path):
+        return _user_facing_error(
+            f"file_path does not exist or is not a file: {file_path!r}",
+            "We couldn't find the signature image; please attach it again.",
+        )
+    filename = (filename or os.path.basename(file_path)).strip() or "signature.png"
+    try:
+        content_bytes = open(file_path, "rb").read()
+    except OSError as e:
+        return _user_facing_error(
+            f"could not read file at {file_path!r}: {e!s}",
+            "We couldn't read the signature image; please try attaching it again.",
+        )
+    file_content_base64 = base64.b64encode(content_bytes).decode("ascii")
     ctx = runtime.context
     api_base_url = (ctx.api_base_url or "").strip()
     api_key = ctx.api_key or ""
     user_id = ctx.user_id or ""
     customer_id = (ctx.customer_id or "").strip()
     if not api_base_url:
-        return "Error: API base URL is not configured. Set API_BASE_URL."
+        return _user_facing_error(
+            "API base URL is not configured. Set API_BASE_URL.",
+            "We're having a configuration issue; please try again later or contact support.",
+        )
     if not api_key:
-        return "Error: API key is not configured. Set API_KEY."
+        return _user_facing_error(
+            "API key is not configured. Set API_KEY.",
+            "We're having a configuration issue; please try again later or contact support.",
+        )
     if not customer_id:
-        return "Error: Customer ID is not configured. Set CUSTOMER_ID to upload a signature."
+        return _user_facing_error(
+            "Customer ID is not configured. Set CUSTOMER_ID to upload a signature.",
+            "We couldn't find your application; please complete the earlier steps first.",
+        )
     return await _upload_signature_file(
         api_base_url,
         api_key,
@@ -886,6 +1118,7 @@ async def upload_signature(
         customer_id,
         file_content_base64,
         filename,
+        getattr(ctx, "accept_language", "") or "",
     )
 
 
@@ -906,13 +1139,56 @@ async def send_to_underwriting(
     user_id = ctx.user_id or ""
     customer_id = (ctx.customer_id or "").strip()
     if not api_base_url:
-        return "Error: API base URL is not configured. Set API_BASE_URL."
+        return _user_facing_error(
+            "API base URL is not configured. Set API_BASE_URL.",
+            "We're having a configuration issue; please try again later or contact support.",
+        )
     if not api_key:
-        return "Error: API key is not configured. Set API_KEY."
+        return _user_facing_error(
+            "API key is not configured. Set API_KEY.",
+            "We're having a configuration issue; please try again later or contact support.",
+        )
     if not customer_id:
-        return "Error: Customer ID is not configured. Set CUSTOMER_ID to send to underwriting."
+        return _user_facing_error(
+            "Customer ID is not configured. Set CUSTOMER_ID to send to underwriting.",
+            "We couldn't find your application; please complete the earlier steps first.",
+        )
+    headers = _api_headers(api_key, user_id, getattr(ctx, "accept_language", "") or "")
+    customer, fetch_err = await _fetch_customer(api_base_url, customer_id, headers)
+    if fetch_err:
+        return fetch_err
+    status = (customer.get("status") or "").strip()
+    if status != "InProgress":
+        if status == "UnderReview":
+            return _user_facing_error(
+                "Application is not ready to send to underwriting; current status is UnderReview.",
+                "The application is under review; we will notify you when it is approved or if we need more information.",
+            )
+        if status == "Approved":
+            return _user_facing_error(
+                "Application is not ready to send to underwriting; current status is Approved.",
+                "The application is already approved; you can proceed to payment.",
+            )
+        if status == "Rejected":
+            return _user_facing_error(
+                "Application is not ready to send to underwriting; current status is Rejected.",
+                "The application was rejected; please contact support for next steps.",
+            )
+        if status == "PendingPayment":
+            return _user_facing_error(
+                "Application is not ready to send to underwriting; current status is PendingPayment.",
+                "You have already proceeded to payment; you can pay or request the payment link.",
+            )
+        if status == "Active":
+            return _user_facing_error(
+                "Application is not ready to send to underwriting; current status is Active.",
+                "Onboarding is already complete.",
+            )
+        return _user_facing_error(
+            f"Application is not ready to send to underwriting; current status is {status or 'unknown'}.",
+            "Please check the current status of your application.",
+        )
     url = f"{api_base_url.rstrip('/')}/customers/{customer_id}/create-application"
-    headers = _api_headers(api_key, user_id)
     try:
         async with httpx.AsyncClient() as client:
             resp = await client.post(
@@ -921,9 +1197,15 @@ async def send_to_underwriting(
             resp.raise_for_status()
             return "Application sent to underwriting successfully. Status may change to UnderReview."
     except httpx.HTTPStatusError as e:
-        return f"API error {e.response.status_code}: {e.response.text}"
+        return _user_facing_error(
+            f"API error {e.response.status_code}: {e.response.text}",
+            "We couldn't submit to underwriting right now; please try again in a moment.",
+        )
     except Exception as e:
-        return f"Error sending to underwriting: {e!s}"
+        return _user_facing_error(
+            f"Sending to underwriting failed: {e!s}",
+            "Something went wrong; please try again.",
+        )
 
 
 @tool
@@ -942,13 +1224,56 @@ async def proceed_to_payment(
     user_id = ctx.user_id or ""
     customer_id = (ctx.customer_id or "").strip()
     if not api_base_url:
-        return "Error: API base URL is not configured. Set API_BASE_URL."
+        return _user_facing_error(
+            "API base URL is not configured. Set API_BASE_URL.",
+            "We're having a configuration issue; please try again later or contact support.",
+        )
     if not api_key:
-        return "Error: API key is not configured. Set API_KEY."
+        return _user_facing_error(
+            "API key is not configured. Set API_KEY.",
+            "We're having a configuration issue; please try again later or contact support.",
+        )
     if not customer_id:
-        return "Error: Customer ID is not configured. Set CUSTOMER_ID."
+        return _user_facing_error(
+            "Customer ID is not configured. Set CUSTOMER_ID.",
+            "We couldn't find your application; please complete the earlier steps first.",
+        )
+    headers = _api_headers(api_key, user_id, getattr(ctx, "accept_language", "") or "")
+    customer, fetch_err = await _fetch_customer(api_base_url, customer_id, headers)
+    if fetch_err:
+        return fetch_err
+    status = (customer.get("status") or "").strip()
+    if status != "Approved":
+        if status == "InProgress":
+            return _user_facing_error(
+                "Cannot proceed to payment; current status is InProgress.",
+                "The application must be sent to underwriting and approved before you can proceed to payment.",
+            )
+        if status == "UnderReview":
+            return _user_facing_error(
+                "Cannot proceed to payment; current status is UnderReview.",
+                "The application is under review; we will notify you when it is approved.",
+            )
+        if status == "Rejected":
+            return _user_facing_error(
+                "Cannot proceed to payment; current status is Rejected.",
+                "The application was rejected; please contact support for next steps.",
+            )
+        if status == "PendingPayment":
+            return _user_facing_error(
+                "Cannot proceed to payment; current status is already PendingPayment.",
+                "You have already proceeded to payment; you can pay or request the payment link.",
+            )
+        if status == "Active":
+            return _user_facing_error(
+                "Cannot proceed to payment; current status is Active.",
+                "Onboarding is already complete.",
+            )
+        return _user_facing_error(
+            f"Cannot proceed to payment; current status is {status or 'unknown'}.",
+            "Please check the current status of your application.",
+        )
     url = f"{api_base_url.rstrip('/')}/customers/{customer_id}"
-    headers = _api_headers(api_key, user_id)
     body = {"status": "PendingPayment"}
     try:
         async with httpx.AsyncClient() as client:
@@ -956,9 +1281,15 @@ async def proceed_to_payment(
             resp.raise_for_status()
             return "Customer status updated to PendingPayment. They can now pay or receive the payment link."
     except httpx.HTTPStatusError as e:
-        return f"API error {e.response.status_code}: {e.response.text}"
+        return _user_facing_error(
+            f"API error {e.response.status_code}: {e.response.text}",
+            "We couldn't update the status right now; please try again in a moment.",
+        )
     except Exception as e:
-        return f"Error updating status: {e!s}"
+        return _user_facing_error(
+            f"Updating status failed: {e!s}",
+            "Something went wrong; please try again.",
+        )
 
 
 @tool
@@ -978,14 +1309,26 @@ async def send_payment_link_email(
     customer_id = (ctx.customer_id or "").strip()
     app_origin = (getattr(ctx, "app_origin", None) or "").strip()
     if not api_base_url:
-        return "Error: API base URL is not configured. Set API_BASE_URL."
+        return _user_facing_error(
+            "API base URL is not configured. Set API_BASE_URL.",
+            "We're having a configuration issue; please try again later or contact support.",
+        )
     if not api_key:
-        return "Error: API key is not configured. Set API_KEY."
+        return _user_facing_error(
+            "API key is not configured. Set API_KEY.",
+            "We're having a configuration issue; please try again later or contact support.",
+        )
     if not customer_id:
-        return "Error: Customer ID is not configured. Set CUSTOMER_ID."
+        return _user_facing_error(
+            "Customer ID is not configured. Set CUSTOMER_ID.",
+            "We couldn't find your application; please complete the earlier steps first.",
+        )
     if not app_origin:
-        return "Error: app_origin (APP_ORIGIN) is not set; required to build payment link."
-    headers = _api_headers(api_key, user_id)
+        return _user_facing_error(
+            "app_origin (APP_ORIGIN) is not set; required to build payment link.",
+            "We can't send the payment link right now; please try again later or contact support.",
+        )
+    headers = _api_headers(api_key, user_id, getattr(ctx, "accept_language", "") or "")
     get_url = f"{api_base_url.rstrip('/')}/customers/{customer_id}"
     try:
         async with httpx.AsyncClient() as client:
@@ -993,16 +1336,56 @@ async def send_payment_link_email(
             resp.raise_for_status()
             data = resp.json()
     except httpx.HTTPStatusError as e:
-        return f"API error fetching customer: {e.response.status_code}: {e.response.text}"
+        return _user_facing_error(
+            f"API error fetching customer: {e.response.status_code}: {e.response.text}",
+            "We couldn't load your details to send the payment link; please try again.",
+        )
     except Exception as e:
-        return f"Error fetching customer: {e!s}"
+        return _user_facing_error(
+            f"Fetching customer failed: {e!s}",
+            "Something went wrong; please try again.",
+        )
     if isinstance(data, dict) and "data" in data:
         customer = data["data"]
     else:
         customer = data if isinstance(data, dict) else {}
+    status = (customer.get("status") or "").strip()
+    if status != "PendingPayment":
+        if status == "InProgress":
+            return _user_facing_error(
+                "Cannot send payment link; current status is InProgress.",
+                "The application must be sent to underwriting and approved, then proceed to payment, before we can send the payment link.",
+            )
+        if status == "UnderReview":
+            return _user_facing_error(
+                "Cannot send payment link; current status is UnderReview.",
+                "The application is under review; we will notify you when it is approved.",
+            )
+        if status == "Approved":
+            return _user_facing_error(
+                "Cannot send payment link; current status is Approved.",
+                "Please proceed to payment first; then we can send you the payment link.",
+            )
+        if status == "Rejected":
+            return _user_facing_error(
+                "Cannot send payment link; current status is Rejected.",
+                "The application was rejected; please contact support for next steps.",
+            )
+        if status == "Active":
+            return _user_facing_error(
+                "Cannot send payment link; current status is Active.",
+                "Onboarding is already complete.",
+            )
+        return _user_facing_error(
+            f"Cannot send payment link; current status is {status or 'unknown'}.",
+            "Please check the current status of your application.",
+        )
     email = customer.get("emailId") or customer.get("email") or ""
     if not email:
-        return "Error: Customer email not found; cannot send payment link."
+        return _user_facing_error(
+            "Customer email not found; cannot send payment link.",
+            "We don't have your email on file; please update your details so we can send the payment link.",
+        )
     payment_link = f"{app_origin.rstrip('/')}/customer/payment/{customer_id}"
     now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
     put_url = f"{api_base_url.rstrip('/')}/customers/{customer_id}"
@@ -1016,9 +1399,15 @@ async def send_payment_link_email(
             put_resp = await client.put(put_url, headers=headers, json=put_body, timeout=30.0)
             put_resp.raise_for_status()
     except httpx.HTTPStatusError as e:
-        return f"API error updating customer: {e.response.status_code}: {e.response.text}"
+        return _user_facing_error(
+            f"API error updating customer: {e.response.status_code}: {e.response.text}",
+            "We couldn't send the payment link right now; please try again.",
+        )
     except Exception as e:
-        return f"Error updating customer: {e!s}"
+        return _user_facing_error(
+            f"Updating customer failed: {e!s}",
+            "Something went wrong; please try again.",
+        )
     post_url = f"{api_base_url.rstrip('/')}/customers/paymentLink"
     post_body = {"to": email, "link": payment_link}
     try:
@@ -1028,9 +1417,15 @@ async def send_payment_link_email(
             )
             post_resp.raise_for_status()
     except httpx.HTTPStatusError as e:
-        return f"Customer updated but API error sending payment link email: {e.response.status_code}: {e.response.text}"
+        return _user_facing_error(
+            f"Customer updated but API error sending payment link email: {e.response.status_code}: {e.response.text}",
+            "We updated your record but couldn't send the email; please try again or check your email later.",
+        )
     except Exception as e:
-        return f"Customer updated but error sending payment link email: {e!s}"
+        return _user_facing_error(
+            f"Customer updated but error sending payment link email: {e!s}",
+            "We updated your record but something went wrong sending the email; please try again.",
+        )
     return "Payment link email sent to the customer and customer record updated."
 
 
@@ -1051,13 +1446,56 @@ async def complete_payment(
     user_id = ctx.user_id or ""
     customer_id = (ctx.customer_id or "").strip()
     if not api_base_url:
-        return "Error: API base URL is not configured. Set API_BASE_URL."
+        return _user_facing_error(
+            "API base URL is not configured. Set API_BASE_URL.",
+            "We're having a configuration issue; please try again later or contact support.",
+        )
     if not api_key:
-        return "Error: API key is not configured. Set API_KEY."
+        return _user_facing_error(
+            "API key is not configured. Set API_KEY.",
+            "We're having a configuration issue; please try again later or contact support.",
+        )
     if not customer_id:
-        return "Error: Customer ID is not configured. Set CUSTOMER_ID."
+        return _user_facing_error(
+            "Customer ID is not configured. Set CUSTOMER_ID.",
+            "We couldn't find your application; please complete the earlier steps first.",
+        )
+    headers = _api_headers(api_key, user_id, getattr(ctx, "accept_language", "") or "")
+    customer, fetch_err = await _fetch_customer(api_base_url, customer_id, headers)
+    if fetch_err:
+        return fetch_err
+    status = (customer.get("status") or "").strip()
+    if status != "PendingPayment":
+        if status == "Active":
+            return _user_facing_error(
+                "Cannot complete payment; current status is already Active.",
+                "Onboarding is already complete.",
+            )
+        if status == "InProgress":
+            return _user_facing_error(
+                "Cannot complete payment; current status is InProgress.",
+                "The application must be sent to underwriting and approved, then proceed to payment, before we can mark payment complete.",
+            )
+        if status == "UnderReview":
+            return _user_facing_error(
+                "Cannot complete payment; current status is UnderReview.",
+                "The application is under review; we will notify you when it is approved.",
+            )
+        if status == "Approved":
+            return _user_facing_error(
+                "Cannot complete payment; current status is Approved.",
+                "Please proceed to payment first; then we can record payment completion.",
+            )
+        if status == "Rejected":
+            return _user_facing_error(
+                "Cannot complete payment; current status is Rejected.",
+                "The application was rejected; please contact support for next steps.",
+            )
+        return _user_facing_error(
+            f"Cannot complete payment; current status is {status or 'unknown'}.",
+            "Please check the current status of your application.",
+        )
     url = f"{api_base_url.rstrip('/')}/customers/{customer_id}"
-    headers = _api_headers(api_key, user_id)
     now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
     body = {
         "paymentCompleted": True,
@@ -1070,9 +1508,15 @@ async def complete_payment(
             resp.raise_for_status()
             return "Payment marked complete. Customer status is now Active. Onboarding complete."
     except httpx.HTTPStatusError as e:
-        return f"API error {e.response.status_code}: {e.response.text}"
+        return _user_facing_error(
+            f"API error {e.response.status_code}: {e.response.text}",
+            "We couldn't mark payment complete right now; please try again in a moment.",
+        )
     except Exception as e:
-        return f"Error completing payment: {e!s}"
+        return _user_facing_error(
+            f"Completing payment failed: {e!s}",
+            "Something went wrong; please try again.",
+        )
 
 
 def _is_gpt_image_model(model: str) -> bool:
@@ -1118,10 +1562,16 @@ async def generate_image(
     """
     api_key = os.environ.get("OPENAI_API_KEY")
     if not api_key:
-        return "Error: OPENAI_API_KEY is not set. Set it to use image generation."
+        return _user_facing_error(
+            "OPENAI_API_KEY is not set. Set it to use image generation.",
+            "Image generation isn't available right now; please try again later.",
+        )
     prompt = (prompt or "").strip()
     if not prompt:
-        return "Error: prompt cannot be empty."
+        return _user_facing_error(
+            "prompt cannot be empty.",
+            "Please describe the image you'd like me to generate.",
+        )
     try:
         client = AsyncOpenAI(api_key=api_key)
         kwargs: dict[str, Any] = {
@@ -1148,7 +1598,10 @@ async def generate_image(
 
         response = await client.images.generate(**kwargs)
         if not response.data or len(response.data) == 0:
-            return "Error generating image: no data in response."
+            return _user_facing_error(
+                "generating image: no data in response.",
+                "We couldn't generate the image; please try again.",
+            )
 
         item = response.data[0]
         url = getattr(item, "url", None)
@@ -1159,9 +1612,18 @@ async def generate_image(
         if b64:
             n_chars = len(b64)
             if response_format == "url" and not _is_gpt_image_model(model):
-                return "Error generating image: requested URL but got base64."
+                return _user_facing_error(
+                    "generating image: requested URL but got base64.",
+                    "We couldn't generate the image in the requested format; please try again.",
+                )
             return f"Image generated (base64, {n_chars} characters). Use the tool result to display the image."
-        return "Error generating image: no URL or base64 in response."
+        return _user_facing_error(
+            "generating image: no URL or base64 in response.",
+            "We couldn't generate the image; please try again.",
+        )
     except Exception as e:
         logger.warning("Image generation failed: %s", e)
-        return f"Error generating image: {e!s}"
+        return _user_facing_error(
+            f"generating image: {e!s}",
+            "We couldn't generate the image; please try again.",
+        )

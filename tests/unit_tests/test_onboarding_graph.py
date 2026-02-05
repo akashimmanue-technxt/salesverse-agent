@@ -1,10 +1,12 @@
 """Unit tests for onboarding graph helpers (_build_user_info, _build_conversation_context, _tools_for_context, summarize_if_needed)."""
 
+import tempfile
+from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from langchain_core.messages import HumanMessage
+from langchain_core.messages import AIMessage, HumanMessage
 
 from onboarding_agent.context import Context
 from onboarding_agent.graph import (
@@ -12,8 +14,11 @@ from onboarding_agent.graph import (
     _build_conversation_context,
     _build_user_info,
     _get_context_from_config,
+    _is_first_turn,
     _should_summarize,
     _tools_for_context,
+    call_model,
+    extract_user_image,
     route_after_start,
     summarize_if_needed,
 )
@@ -68,13 +73,43 @@ def test_build_conversation_context_empty_when_no_messages() -> None:
 
 
 def test_build_conversation_context_reminder_when_messages_exist() -> None:
-    """When state has messages, conversation_context is the do-not-re-ask reminder."""
+    """When state has messages, conversation_context is the do-not-re-ask reminder and progress hint."""
     state: State = {"messages": [HumanMessage(content="Hi")]}
     text = _build_conversation_context(state)
     assert "Reminder" in text
     assert "already provided" in text
     assert "do not ask for them again" in text
     assert "name" in text and "email" in text and "mobile" in text
+    assert "step" in text or "still needed" in text or "ask only for what" in text
+
+
+def test_is_first_turn_true_when_single_human_message() -> None:
+    """_is_first_turn is True when state has exactly one message and it is from the user."""
+    state: State = {"messages": [HumanMessage(content="Hi")]}
+    assert _is_first_turn(state) is True
+
+
+def test_is_first_turn_false_when_no_messages() -> None:
+    """_is_first_turn is False when state has no messages."""
+    state: State = {"messages": []}
+    assert _is_first_turn(state) is False
+
+
+def test_is_first_turn_false_when_two_messages() -> None:
+    """_is_first_turn is False when state has more than one message."""
+    state: State = {
+        "messages": [
+            HumanMessage(content="Hi"),
+            AIMessage(content="Hello! How can I help?"),
+        ]
+    }
+    assert _is_first_turn(state) is False
+
+
+def test_is_first_turn_false_when_single_ai_message() -> None:
+    """_is_first_turn is False when the only message is not from the user."""
+    state: State = {"messages": [AIMessage(content="Hello")]}
+    assert _is_first_turn(state) is False
 
 
 def test_tools_for_context_with_customer_id_returns_all_tools() -> None:
@@ -221,6 +256,53 @@ def test_route_after_start_summarize_takes_precedence_over_image() -> None:
     content = [{"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,abc"}}]
     state = State(messages=[HumanMessage(content=content), HumanMessage(content=content)])
     assert route_after_start(state, _MockRuntime(ctx)) == "summarize_if_needed"
+
+
+# --- extract_user_image ---
+
+
+def test_extract_user_image_empty_messages_returns_none_path() -> None:
+    """When there are no messages, extract_user_image sets last_user_image_path and last_user_image_mime to None."""
+    state = State(messages=[])
+    result = extract_user_image(state)
+    assert result == {"last_user_image_path": None, "last_user_image_mime": None}
+
+
+def test_extract_user_image_last_message_not_human_returns_none_path() -> None:
+    """When the last message is not a HumanMessage, extract_user_image sets last_user_image_path and last_user_image_mime to None."""
+    from langchain_core.messages import AIMessage
+
+    state = State(messages=[HumanMessage(content="Hi"), AIMessage(content="Hello")])
+    result = extract_user_image(state)
+    assert result == {"last_user_image_path": None, "last_user_image_mime": None}
+
+
+def test_extract_user_image_last_message_human_with_image_writes_and_returns_path() -> None:
+    """When the last message is a HumanMessage with an image, extract_user_image writes the file and returns path and mime."""
+    import base64
+
+    payload = base64.b64encode(b"fake image bytes").decode("ascii")
+    content = [
+        {"type": "text", "text": "here is my passport"},
+        {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{payload}"}},
+    ]
+    state = State(messages=[HumanMessage(content=content)])
+    result = extract_user_image(state)
+    assert "last_user_image_path" in result
+    assert "last_user_image_mime" in result
+    path = result["last_user_image_path"]
+    assert path is not None
+    assert Path(path).exists()
+    assert Path(path).read_bytes() == b"fake image bytes"
+    assert result["last_user_image_mime"] == "image/jpeg"  # magic bytes default to .jpg
+    Path(path).unlink(missing_ok=True)
+
+
+def test_extract_user_image_last_message_human_no_image_returns_none_path() -> None:
+    """When the last message is a HumanMessage with no image, extract_user_image sets last_user_image_path and last_user_image_mime to None."""
+    state = State(messages=[HumanMessage(content="Just text, no image")])
+    result = extract_user_image(state)
+    assert result == {"last_user_image_path": None, "last_user_image_mime": None}
 
 
 @pytest.mark.anyio
@@ -543,9 +625,7 @@ async def test_update_customer_product_with_plan_mocked(mock_client_class) -> No
 
 @patch("onboarding_agent.tools.httpx.AsyncClient")
 async def test_upload_kyc_document_mocked(mock_client_class) -> None:
-    """Test upload_kyc_document POSTs file then PUTs customer with kycIdProof and kycIdNumber."""
-    import base64
-
+    """Test upload_kyc_document reads file from file_path, POSTs then PUTs customer with kycIdProof and kycIdNumber."""
     upload_resp = MagicMock()
     upload_resp.raise_for_status = MagicMock()
     upload_resp.json.return_value = {
@@ -574,32 +654,35 @@ async def test_upload_kyc_document_mocked(mock_client_class) -> None:
             api_key="key",
         )
     )
-    file_b64 = base64.b64encode(b"fake image content").decode("ascii")
-    result = await tools.upload_kyc_document.coroutine(
-        file_content_base64=file_b64,
-        filename="pass.jpg",
-        kyc_id_number="A12345678",
-        runtime=runtime,
-    )
-    assert "uploaded" in result.lower() and "customer" in result.lower()
-    mock_client.post.assert_called_once()
-    post_call = mock_client.post.call_args
-    assert "file-upload/single/file" in post_call[0][0]
-    assert post_call[1]["files"]["file"][0] == "pass.jpg"
-    assert post_call[1]["data"] == {"folder": "customer-onboarding", "fileType": "image"}
-    mock_client.put.assert_called_once()
-    put_call = mock_client.put.call_args
-    assert "/customers/cust-123" in put_call[0][0]
-    json_body = put_call[1]["json"]
-    assert json_body["kycIdProof"] == "https://s3.example.com/customer-onboarding/doc.jpg"
-    assert json_body["kycIdNumber"] == "A12345678"
+    with tempfile.NamedTemporaryFile(suffix=".jpg", delete=False) as f:
+        f.write(b"fake image content")
+        file_path = f.name
+    try:
+        result = await tools.upload_kyc_document.coroutine(
+            file_path=file_path,
+            filename="pass.jpg",
+            kyc_id_number="A12345678",
+            runtime=runtime,
+        )
+        assert "uploaded" in result.lower() and "customer" in result.lower()
+        mock_client.post.assert_called_once()
+        post_call = mock_client.post.call_args
+        assert "file-upload/single/file" in post_call[0][0]
+        assert post_call[1]["files"]["file"][0] == "pass.jpg"
+        assert post_call[1]["data"] == {"folder": "customer-onboarding", "fileType": "image"}
+        mock_client.put.assert_called_once()
+        put_call = mock_client.put.call_args
+        assert "/customers/cust-123" in put_call[0][0]
+        json_body = put_call[1]["json"]
+        assert json_body["kycIdProof"] == "https://s3.example.com/customer-onboarding/doc.jpg"
+        assert json_body["kycIdNumber"] == "A12345678"
+    finally:
+        Path(file_path).unlink(missing_ok=True)
 
 
 @patch("onboarding_agent.tools.httpx.AsyncClient")
 async def test_upload_kyc_document_mocked_no_kyc_id_number(mock_client_class) -> None:
     """Test upload_kyc_document PUT body has kycIdProof only when kyc_id_number not provided."""
-    import base64
-
     upload_resp = MagicMock()
     upload_resp.raise_for_status = MagicMock()
     upload_resp.json.return_value = {
@@ -625,28 +708,27 @@ async def test_upload_kyc_document_mocked_no_kyc_id_number(mock_client_class) ->
             api_key="key",
         )
     )
-    file_b64 = base64.b64encode(b"x").decode("ascii")
-    await tools.upload_kyc_document.coroutine(
-        file_content_base64=file_b64,
-        filename="ic.png",
-        runtime=runtime,
-    )
-    put_call = mock_client.put.call_args
-    json_body = put_call[1]["json"]
-    assert json_body["kycIdProof"] == "https://s3.example.com/doc.jpg"
-    assert "kycIdNumber" not in json_body
+    with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as f:
+        f.write(b"x")
+        file_path = f.name
+    try:
+        await tools.upload_kyc_document.coroutine(
+            file_path=file_path,
+            filename="ic.png",
+            runtime=runtime,
+        )
+        put_call = mock_client.put.call_args
+        json_body = put_call[1]["json"]
+        assert json_body["kycIdProof"] == "https://s3.example.com/doc.jpg"
+        assert "kycIdNumber" not in json_body
+    finally:
+        Path(file_path).unlink(missing_ok=True)
 
 
 @patch("onboarding_agent.tools.httpx.AsyncClient")
-async def test_upload_kyc_document_unpadded_base64_succeeds(mock_client_class) -> None:
-    """Upload succeeds when base64 string has no padding (e.g. from frontend); _sanitize_base64 adds it."""
-    import base64
-
+async def test_upload_kyc_document_reads_from_file_path(mock_client_class) -> None:
+    """Upload reads file from file_path and POSTs correct bytes; filename defaults to basename when omitted."""
     raw = b"fake image"
-    padded_b64 = base64.b64encode(raw).decode("ascii")
-    assert padded_b64.endswith("=")
-    unpadded_b64 = padded_b64.rstrip("=")
-
     upload_resp = MagicMock()
     upload_resp.raise_for_status = MagicMock()
     upload_resp.json.return_value = {
@@ -670,16 +752,39 @@ async def test_upload_kyc_document_unpadded_base64_succeeds(mock_client_class) -
             api_key="key",
         )
     )
+    with tempfile.NamedTemporaryFile(suffix=".jpg", delete=False) as f:
+        f.write(raw)
+        file_path = f.name
+    try:
+        result = await tools.upload_kyc_document.coroutine(
+            file_path=file_path,
+            runtime=runtime,
+        )
+        assert "uploaded" in result.lower() or "customer" in result.lower()
+        mock_client.post.assert_called_once()
+        post_files = mock_client.post.call_args[1]["files"]
+        assert post_files["file"][0] == Path(file_path).name
+        assert post_files["file"][1] == raw
+    finally:
+        Path(file_path).unlink(missing_ok=True)
+
+
+async def test_upload_kyc_document_missing_file_returns_error() -> None:
+    """When file_path does not exist, upload_kyc_document returns a clear error."""
+    runtime = _MockRuntime(
+        Context(
+            user_id="u1",
+            customer_id="cust-123",
+            api_base_url="https://api.test.com",
+            api_key="key",
+        )
+    )
     result = await tools.upload_kyc_document.coroutine(
-        file_content_base64=unpadded_b64,
-        filename="doc.jpg",
+        file_path="/nonexistent/path/to/image.jpg",
         runtime=runtime,
     )
-    assert "uploaded" in result.lower() or "customer" in result.lower()
-    mock_client.post.assert_called_once()
-    post_files = mock_client.post.call_args[1]["files"]
-    assert post_files["file"][0] == "doc.jpg"
-    assert post_files["file"][1] == raw
+    assert result.startswith("Error:")
+    assert "file_path" in result or "exist" in result.lower()
 
 
 def test_parse_image_from_message_content_no_image_returns_none() -> None:
@@ -742,8 +847,154 @@ def test_parse_image_from_message_content_message_like_uses_content_blocks() -> 
     assert result2[1] == "passport.png"
 
 
+def test_replace_message_image_with_text_note_removes_image_and_adds_note() -> None:
+    """When message has text + image, replace_message_image_with_text_note returns HumanMessage with only text and attachment note."""
+    note = "[User attached an image; the file path is provided in the system message.]"
+    msg = HumanMessage(
+        content=[
+            {"type": "text", "text": "Here is my passport"},
+            {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,abc"}},
+        ]
+    )
+    out = utils.replace_message_image_with_text_note(msg, note)
+    assert isinstance(out, HumanMessage)
+    content = out.content
+    assert isinstance(content, str)
+    assert "Here is my passport" in content
+    assert note in content
+    assert "base64" not in content and "image_url" not in content
+
+
+def test_replace_message_image_with_text_note_no_image_returns_unchanged() -> None:
+    """When message has no image block, replace_message_image_with_text_note returns the message unchanged."""
+    msg = HumanMessage(content="Just text, no image")
+    note = "[User attached an image; the file path is provided in the system message.]"
+    out = utils.replace_message_image_with_text_note(msg, note)
+    assert out is msg
+    assert out.content == "Just text, no image"
+
+
+def test_replace_message_image_with_text_note_text_only_list_unchanged() -> None:
+    """When message has only text blocks (list content), no image, returns unchanged."""
+    msg = HumanMessage(content=[{"type": "text", "text": "Hello"}, {"type": "text", "text": "World"}])
+    out = utils.replace_message_image_with_text_note(msg, "attachment note")
+    assert out is msg
+
+
+def test_mime_from_extension() -> None:
+    """mime_from_extension maps file extensions to MIME types."""
+    assert utils.mime_from_extension(".webp") == "image/webp"
+    assert utils.mime_from_extension(".png") == "image/png"
+    assert utils.mime_from_extension(".jpg") == "image/jpeg"
+    assert utils.mime_from_extension(".jpeg") == "image/jpeg"
+    assert utils.mime_from_extension(".gif") == "image/gif"
+    assert utils.mime_from_extension("") == "image/jpeg"
+    assert utils.mime_from_extension(".unknown") == "image/jpeg"
+
+
+def test_fix_message_image_mime_image_url() -> None:
+    """fix_message_image_mime rewrites image_url data URL to use the given MIME."""
+    msg = HumanMessage(
+        content=[
+            {"type": "text", "text": "Here is my passport"},
+            {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,abc123"}},
+        ]
+    )
+    out = utils.fix_message_image_mime(msg, "image/webp")
+    assert isinstance(out, HumanMessage)
+    parts = getattr(out, "content_blocks", None) or (out.content if isinstance(out.content, list) else [])
+    assert len(parts) >= 2
+    assert parts[0].get("type") == "text"
+    # Provider may normalize image_url to image block; either way MIME should be image/webp
+    image_part = next((p for p in parts if p.get("type") in ("image_url", "image")), None)
+    assert image_part is not None
+    url = (image_part.get("image_url") or {}).get("url", "") if isinstance(image_part.get("image_url"), dict) else image_part.get("url", "")
+    if url:
+        assert "image/webp" in url and "base64,abc123" in url
+    else:
+        assert image_part.get("mime_type") == "image/webp"
+
+
+def test_fix_message_image_mime_image_block() -> None:
+    """fix_message_image_mime sets mime_type on image block."""
+    msg = HumanMessage(
+        content=[
+            {"type": "image", "base64": "YWJj", "mime_type": "image/jpeg"},
+        ]
+    )
+    out = utils.fix_message_image_mime(msg, "image/png")
+    assert isinstance(out, HumanMessage)
+    assert isinstance(out.content, list)
+    part = out.content[0]
+    assert part.get("type") == "image"
+    assert part.get("mime_type") == "image/png"
+
+
+def test_fix_message_image_mime_no_image_returns_unchanged() -> None:
+    """fix_message_image_mime returns message unchanged when there is no image block."""
+    msg = HumanMessage(content="Just text")
+    out = utils.fix_message_image_mime(msg, "image/webp")
+    assert out is msg
+
+
+def test_message_has_image() -> None:
+    """message_has_image returns True when message has image block, False otherwise."""
+    msg_with_image = HumanMessage(
+        content=[{"type": "text", "text": "Hi"}, {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,x"}}]
+    )
+    assert utils.message_has_image(msg_with_image) is True
+    msg_text = HumanMessage(content="Just text")
+    assert utils.message_has_image(msg_text) is False
+
+
+@pytest.mark.anyio
+async def test_call_model_with_image_path_and_mime_sends_fixed_mime_multimodal() -> None:
+    """When path and mime are set and last message has image, call_model sends that message with fixed MIME (not text-only)."""
+    content = [
+        {"type": "text", "text": "Upload this passport"},
+        {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,abc123"}},
+    ]
+    state = State(
+        messages=[HumanMessage(content=content)],
+        last_user_image_path="/tmp/upload_123.webp",
+        last_user_image_mime="image/webp",
+    )
+    ctx = Context(user_id="u1", customer_id="c1")
+    runtime = _MockRuntime(ctx)
+
+    mock_llm = MagicMock()
+    bound = AsyncMock()
+    mock_llm.bind_tools.return_value = bound
+    mock_aimessage = MagicMock()
+    mock_aimessage.content = "I will upload the document."
+    bound.ainvoke = AsyncMock(return_value=mock_aimessage)
+
+    with patch("onboarding_agent.graph.utils.load_chat_model", return_value=mock_llm):
+        await call_model(state, runtime)
+
+    bound.ainvoke.assert_called_once()
+    call_args = bound.ainvoke.call_args[0][0]
+    assert len(call_args) >= 2
+    user_msg = call_args[-1]
+    assert isinstance(user_msg, HumanMessage)
+    parts = getattr(user_msg, "content_blocks", None) or (user_msg.content if isinstance(user_msg.content, list) else [])
+    image_part = next((p for p in parts if isinstance(p, dict) and p.get("type") in ("image_url", "image")), None)
+    assert image_part is not None, "Message should contain image for analysis (fixed MIME)"
+    url = ""
+    if image_part.get("type") == "image_url":
+        url = (image_part.get("image_url") or {}).get("url", "") if isinstance(image_part.get("image_url"), dict) else ""
+    else:
+        url = image_part.get("url", "")
+    if url:
+        assert url.startswith("data:image/webp;base64,"), "Image URL should have corrected MIME image/webp"
+    else:
+        assert image_part.get("mime_type") == "image/webp"
+
+
 def test_system_prompt_structure_and_placeholders() -> None:
-    """System prompt has critical rules, steps 1-6, and required placeholders including conversation_context."""
+    """System prompt has role/welcome, response guidelines, critical rules, steps 1-6, and required placeholders."""
+    assert "ROLE AND WELCOME" in prompts.SYSTEM_PROMPT or "Welcome" in prompts.SYSTEM_PROMPT
+    assert "RESPONSE GUIDELINES" in prompts.SYSTEM_PROMPT or "one main action" in prompts.SYSTEM_PROMPT
     assert "Critical rules" in prompts.SYSTEM_PROMPT
     assert "create_customer" in prompts.SYSTEM_PROMPT
     assert "ask again" in prompts.SYSTEM_PROMPT or "already provided" in prompts.SYSTEM_PROMPT
@@ -754,6 +1005,29 @@ def test_system_prompt_structure_and_placeholders() -> None:
     assert "{conversation_context}" in prompts.SYSTEM_PROMPT
     assert "Step 1 of 6" not in prompts.SYSTEM_PROMPT
     assert "Step 2 of 6" not in prompts.SYSTEM_PROMPT
+    assert "Tell the user:" in prompts.SYSTEM_PROMPT or "tool result" in prompts.SYSTEM_PROMPT
+
+
+def test_summary_prompt_preserves_step_and_facts() -> None:
+    """SUMMARY_PROMPT instructs to include current step, customer created, and key fields."""
+    assert "step" in prompts.SUMMARY_PROMPT.lower()
+    assert "customer" in prompts.SUMMARY_PROMPT.lower()
+    assert "key" in prompts.SUMMARY_PROMPT.lower() or "collected" in prompts.SUMMARY_PROMPT.lower()
+    assert "{messages}" in prompts.SUMMARY_PROMPT
+
+
+def test_user_facing_error_helper() -> None:
+    """_user_facing_error returns Error + optional Tell the user phrase for LLM to use."""
+    from onboarding_agent.tools import _user_facing_error
+
+    out = _user_facing_error("API key missing.", "Please try again later.")
+    assert out.startswith("Error: ")
+    assert "API key missing" in out
+    assert "Tell the user: " in out
+    assert "Please try again later" in out
+    out_no_phrase = _user_facing_error("Something broke.", None)
+    assert out_no_phrase == "Error: Something broke."
+    assert "Tell the user:" not in out_no_phrase
 
 
 def test_default_system_prompt_formats_with_conversation_context() -> None:

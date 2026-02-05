@@ -7,6 +7,9 @@ __pycache__/
 *.so
 .langgraph_api
 
+# Temp uploads (user-attached images written by graph)
+temp_uploads/
+
 # Distribution / packaging
 .Python
 build/

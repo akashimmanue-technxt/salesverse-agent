@@ -22,19 +22,19 @@ Error-handling strategy (Thinking in LangGraph):
 
 import logging
 from datetime import datetime
-from typing import cast
+from typing import Any, cast
 
-from langchain_core.messages import HumanMessage, RemoveMessage, SystemMessage
+from langchain_core.messages import HumanMessage, RemoveMessage, SystemMessage, ToolMessage
 from langchain_core.messages.utils import count_tokens_approximately
 from langchain_core.runnables import RunnableConfig
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.message import REMOVE_ALL_MESSAGES
-from langgraph.prebuilt import ToolNode
+from langgraph.prebuilt import ToolNode, ToolRuntime
 from langgraph.runtime import Runtime
 from langgraph.store.base import BaseStore
-from langgraph.types import RetryPolicy
+from langgraph.types import RetryPolicy, interrupt
 
-from onboarding_agent import prompts, tools, utils
+from onboarding_agent import hitl, prompts, tools, utils
 from onboarding_agent.context import Context
 from onboarding_agent.state import State
 
@@ -135,6 +135,18 @@ def _get_context_from_config(config: RunnableConfig | None) -> Context | None:
     return None
 
 
+def extract_user_image(state: State) -> dict:
+    """If the last message is a HumanMessage with an image, write it to temp_uploads and set last_user_image_path and last_user_image_mime."""
+    messages = state.get("messages") or []
+    if not messages:
+        return {"last_user_image_path": None, "last_user_image_mime": None}
+    last = messages[-1]
+    if not isinstance(last, HumanMessage):
+        return {"last_user_image_path": None, "last_user_image_mime": None}
+    path, mime = utils.write_image_from_message(last)
+    return {"last_user_image_path": path, "last_user_image_mime": mime}
+
+
 def route_after_start(state: State, config: RunnableConfig | None = None) -> str:
     """Route from START: summarize_if_needed or call_model. Images go to call_model; model decides when to upload KYC."""
     ctx = _get_context_from_config(config)
@@ -201,14 +213,29 @@ async def _build_store_context(runtime: Runtime[Context], query: str) -> str:
 
 
 def _build_conversation_context(state: State) -> str:
-    """Build a short reminder to use conversation history when messages exist."""
-    if not state.get("messages"):
+    """Build a short reminder and progress hint when messages exist."""
+    messages = state.get("messages") or []
+    if not messages:
         return ""
-    return (
+    base = (
         "Reminder: Use any details the user has already provided in this conversation "
         "(name, email, mobile, DOB, proposer same as life insured, KYC type) when calling "
-        "tools; do not ask for them again."
+        "tools; do not ask for them again. "
     )
+    progress_hint = (
+        "If you already know from the conversation which step (1–6) they are on and which of "
+        "(name, email, mobile, DOB, KYC type, occupation, etc.) are collected, state that briefly "
+        "and ask only for what is still needed."
+    )
+    return base + progress_hint
+
+
+def _is_first_turn(state: State) -> bool:
+    """Return True if this is the first user message (exactly one message and it is from the user)."""
+    messages = state.get("messages") or []
+    if len(messages) != 1:
+        return False
+    return isinstance(messages[0], HumanMessage)
 
 
 async def call_model(state: State, runtime: Runtime[Context]) -> dict:
@@ -229,6 +256,19 @@ async def call_model(state: State, runtime: Runtime[Context]) -> dict:
         date=datetime.now().strftime("%Y-%m-%d"),
         time=datetime.now().isoformat(),
     )
+    if _is_first_turn(state):
+        sys += (
+            "\n\nThis is the first message. Greet the user, briefly explain the 6-step flow, "
+            "and ask for the first piece of information (e.g. full name or that they're ready to start with Step 1)."
+        )
+    path = state.get("last_user_image_path")
+    mime = state.get("last_user_image_mime")
+    if path:
+        sys += (
+            "\n\nThe user has attached an image. The file is available at the following path. "
+            "When calling upload_kyc_document or upload_signature, use this path as the file_path argument: "
+            + path
+        )
     messages = state["messages"]
     if ctx.max_messages and ctx.max_messages > 0 and len(messages) > ctx.max_messages:
         messages = list(messages[-ctx.max_messages :])
@@ -237,21 +277,122 @@ async def call_model(state: State, runtime: Runtime[Context]) -> dict:
             len(messages),
             ctx.max_messages,
         )
+    # First turn with image: pass same multimodal message with fixed MIME so the LLM can analyze and call the tool.
+    # Other messages or later turns: replace image with text note so we never resend wrong-MIME image bytes.
+    sanitized = []
+    image_note = (
+        "[User attached an image; the file path is provided in the system message.]"
+        if path
+        else "[User attached an image.]"
+    )
+    for i, m in enumerate(messages):
+        if isinstance(m, HumanMessage):
+            has_image = utils.message_has_image(m)
+            is_last = i == len(messages) - 1
+            if path and mime and is_last and has_image:
+                m = utils.fix_message_image_mime(m, mime)
+            elif has_image:
+                m = utils.replace_message_image_with_text_note(m, image_note)
+        sanitized.append(m)
+    messages_for_llm = sanitized
     tools_to_bind = _tools_for_context(runtime)
     llm = utils.load_chat_model(model)
     system_msg = SystemMessage(content=sys)
     msg = await llm.bind_tools(tools_to_bind).ainvoke(
-        [system_msg, *messages]
+        [system_msg, *messages_for_llm]
     )
-    return {"messages": [msg]}
+    return {
+        "messages": [msg],
+        "last_user_image_path": None,
+        "last_user_image_mime": None,
+        "hitl_gate_next": None,
+    }
 
 
 def route_message(state: State):
-    """Route based on presence of tool calls."""
+    """Route based on presence of tool calls: to hitl_gate (then execute_tools or call_model) or END."""
     msg = state["messages"][-1]
     if getattr(msg, "tool_calls", None):
-        return "execute_tools"
+        return "hitl_gate"
     return END
+
+
+def _tool_by_name() -> dict[str, Any]:
+    """Map tool name to tool callable for HITL execution."""
+    out = {}
+    for t in ONBOARDING_TOOLS:
+        name = getattr(t, "name", None) or getattr(t, "__name__", "")
+        if name:
+            out[name] = t
+    return out
+
+
+async def hitl_gate(state: State, runtime: Runtime[Context]) -> dict:
+    """Run between call_model and execute_tools: interrupt if any tool call requires approval, else pass through.
+
+    When context.hitl_tools is None or {}, no tools require approval (HITL disabled; flow is non-blocking).
+    When resuming after interrupt(), process decisions, execute approved/edited tools, append ToolMessages,
+    and set hitl_gate_next so we route to call_model instead of execute_tools.
+    """
+    from langchain_core.runnables import RunnableConfig
+
+    ctx = runtime.context
+    # None or {} = HITL disabled; non-empty dict = use as policy (enable HITL for those tools)
+    policy = ctx.hitl_tools if ctx.hitl_tools is not None else {}
+    if policy == {}:
+        return {}
+    messages = state.get("messages") or []
+    if not messages:
+        return {}
+    last_msg = messages[-1]
+    tool_calls = getattr(last_msg, "tool_calls", None) or []
+    if not tool_calls:
+        return {}
+    requiring = hitl.get_tool_calls_requiring_approval(tool_calls, policy)
+    if not requiring:
+        return {}
+    payload = hitl.build_hitl_interrupt_payload(tool_calls, policy)
+    decisions = interrupt(payload)
+    if not isinstance(decisions, list):
+        decisions = [decisions] if decisions is not None else []
+    reject_messages, to_execute = hitl.process_hitl_resume(tool_calls, decisions, policy)
+    name_to_tool = _tool_by_name()
+    config = RunnableConfig(configurable={"context": ctx})
+    executed_messages = []
+    for item in to_execute:
+        tool_call_id = item.get("id", "")
+        name = item.get("name", "")
+        args = item.get("args") or {}
+        tool_fn = name_to_tool.get(name)
+        if not tool_fn:
+            executed_messages.append(
+                ToolMessage(content=f"Error: Unknown tool {name!r}.", tool_call_id=tool_call_id)
+            )
+            continue
+        try:
+            # Build ToolRuntime so tools receive context (api_base_url, etc.) as in ToolNode.
+            tool_runtime = ToolRuntime(
+                state=state,
+                tool_call_id=tool_call_id,
+                config=config,
+                context=ctx,
+                store=getattr(runtime, "store", None),
+                stream_writer=getattr(runtime, "stream_writer", None),
+            )
+            result = await tool_fn.ainvoke({"runtime": tool_runtime, **args}, config=config)
+            content = result if isinstance(result, str) else str(result)
+        except Exception as e:
+            content = f"Error: {e!s}"
+        executed_messages.append(ToolMessage(content=content, tool_call_id=tool_call_id))
+    new_messages = list(reject_messages) + list(executed_messages)
+    return {"messages": new_messages, "hitl_gate_next": "call_model"}
+
+
+def route_after_hitl(state: State) -> str:
+    """Route from hitl_gate: to call_model if we just resumed (hitl_gate_next set), else execute_tools."""
+    if state.get("hitl_gate_next") == "call_model":
+        return "call_model"
+    return "execute_tools"
 
 
 tool_node = ToolNode(ONBOARDING_TOOLS)
@@ -262,16 +403,20 @@ _call_model_retry = RetryPolicy(max_attempts=3, initial_interval=1.0)
 _tools_retry = RetryPolicy(max_attempts=3, initial_interval=1.0)
 
 builder = StateGraph(State, context_schema=Context)
+builder.add_node("extract_user_image", extract_user_image)
 builder.add_node("summarize_if_needed", summarize_if_needed, retry_policy=_summarize_retry)
 builder.add_node("call_model", call_model, retry_policy=_call_model_retry)
+builder.add_edge(START, "extract_user_image")
 builder.add_conditional_edges(
-    START,
+    "extract_user_image",
     route_after_start,
     ["summarize_if_needed", "call_model"],
 )
 builder.add_edge("summarize_if_needed", "call_model")
+builder.add_node("hitl_gate", hitl_gate)
 builder.add_node("execute_tools", tool_node, retry_policy=_tools_retry)
-builder.add_conditional_edges("call_model", route_message, ["execute_tools", END])
+builder.add_conditional_edges("call_model", route_message, ["hitl_gate", END])
+builder.add_conditional_edges("hitl_gate", route_after_hitl, ["execute_tools", "call_model"])
 builder.add_edge("execute_tools", "call_model")
 # With LangGraph API / langgraph dev, persistence is handled by the platform; do not pass a custom
 # checkpointer here. For standalone use (e.g. tests), compile with a checkpointer to enable durable
