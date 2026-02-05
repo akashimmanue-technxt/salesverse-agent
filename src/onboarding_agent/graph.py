@@ -46,6 +46,7 @@ ONBOARDING_TOOLS = [
     tools.create_customer,
     tools.update_customer,
     tools.upload_kyc_document,
+    tools.upload_proposal_document,
     tools.send_preview_email,
     tools.upload_signature,
     tools.send_to_underwriting,
@@ -64,9 +65,11 @@ def _build_user_info(runtime: Runtime[Context]) -> str:
     if customer_id:
         parts.append(f"Customer ID (from config): {customer_id}.")
         parts.append(
-            "Customer already exists; you may use get_customer, update_customer, and other tools as needed."
+            "Customer already exists. Call get_customer to load context, then use that data to align your questions: "
+            "ask only for what is still missing for the current step; do not re-ask for fields already in the record or in the conversation."
         )
         parts.append(
+            "You may use get_customer, update_customer, and other tools as needed. "
             "Complete Steps 1-6 in order: customer details -> needs -> plan/premium -> proposal form -> "
             "(optional Send Preview) -> declaration (e-signature) -> confirmation (underwriting / payment / payment link)."
         )
@@ -218,14 +221,15 @@ def _build_conversation_context(state: State) -> str:
     if not messages:
         return ""
     base = (
-        "Reminder: Use any details the user has already provided in this conversation "
-        "(name, email, mobile, DOB, proposer same as life insured, KYC type) when calling "
-        "tools; do not ask for them again. "
+        "Reminder: When a customer exists (Customer ID set), call get_customer to load context. "
+        "Use the returned data (fullName, emailId, mobileNumber, dob, gender, personal.title, status, etc.) to align your questions: "
+        "ask only for what is still missing for the current step; do not re-ask for fields already in the record. "
+        "Use any details the user has already provided in this conversation when calling tools; do not ask for them again. "
+        "Prefer inferring title from name or stored data when possible. "
     )
     progress_hint = (
-        "If you already know from the conversation which step (1–6) they are on and which of "
-        "(name, email, mobile, DOB, KYC type, occupation, etc.) are collected, state that briefly "
-        "and ask only for what is still needed."
+        "After get_customer (or from conversation), identify the current step and what is still needed; "
+        "then ask one clear question or a small grouped ask for the next missing piece(s) only."
     )
     return base + progress_hint
 
@@ -258,15 +262,16 @@ async def call_model(state: State, runtime: Runtime[Context]) -> dict:
     )
     if _is_first_turn(state):
         sys += (
-            "\n\nThis is the first message. Greet the user, briefly explain the 6-step flow, "
-            "and ask for the first piece of information (e.g. full name or that they're ready to start with Step 1)."
+            "\n\nThis is the first message. Keep the greeting to one short, friendly paragraph. "
+            "Then ask for exactly one thing to start (e.g. full name, or 'Ready to start? What's your full name?'). "
+            "Do not list all six steps in detail; a brief mention (e.g. 'we'll go through a few steps together') is enough."
         )
     path = state.get("last_user_image_path")
     mime = state.get("last_user_image_mime")
     if path:
         sys += (
             "\n\nThe user has attached an image. The file is available at the following path. "
-            "When calling upload_kyc_document or upload_signature, use this path as the file_path argument: "
+            "When calling upload_kyc_document, upload_proposal_document, or upload_signature, use this path as the file_path argument: "
             + path
         )
     messages = state["messages"]

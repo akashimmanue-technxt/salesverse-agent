@@ -545,6 +545,9 @@ async def test_update_customer_step3_and_step5_mocked(mock_client_class) -> None
 async def test_send_to_underwriting_mocked(mock_client_class) -> None:
     """Test send_to_underwriting POSTs to .../create-application with empty body."""
     mock_client = AsyncMock()
+    mock_client.get = AsyncMock(
+        return_value=_make_response(200, {"data": {"status": "InProgress"}})
+    )
     mock_client.post = AsyncMock(
         return_value=_make_response(200, {"message": "Undertaking record created successfully"})
     )
@@ -570,6 +573,9 @@ async def test_send_to_underwriting_mocked(mock_client_class) -> None:
 async def test_proceed_to_payment_mocked(mock_client_class) -> None:
     """Test proceed_to_payment PUTs customer with status PendingPayment."""
     mock_client = AsyncMock()
+    mock_client.get = AsyncMock(
+        return_value=_make_response(200, {"data": {"status": "Approved"}})
+    )
     mock_client.put = AsyncMock(
         return_value=_make_response(200, {"id": "cust-123", "status": "PendingPayment"})
     )
@@ -593,6 +599,9 @@ async def test_proceed_to_payment_mocked(mock_client_class) -> None:
 async def test_complete_payment_mocked(mock_client_class) -> None:
     """Test complete_payment PUTs customer with paymentCompleted, paymentDate, status Active."""
     mock_client = AsyncMock()
+    mock_client.get = AsyncMock(
+        return_value=_make_response(200, {"data": {"status": "PendingPayment"}})
+    )
     mock_client.put = AsyncMock(
         return_value=_make_response(200, {"id": "cust-123", "status": "Active"})
     )

@@ -4,6 +4,7 @@ import base64
 import json
 import logging
 import os
+import re
 from datetime import datetime, timezone
 from typing import Any
 from urllib.parse import urlencode
@@ -18,6 +19,55 @@ from onboarding_agent.context import Context
 from onboarding_agent.prompts import KYC_UPLOAD_SUCCESS_NOTE
 
 logger = logging.getLogger(__name__)
+
+# Canonical enum values for customer-onboarding API (align with backend DTOs).
+KYC_TYPES = frozenset({"Passport", "IC"})
+KYC_NORMALIZE = {"passport": "Passport", "ic": "IC", "id": "IC"}
+CUSTOMER_STATUS_VALUES = frozenset(
+    {"InProgress", "PendingPayment", "Active", "Rejected", "UnderReview", "UnderwritingFailed", "Approved"}
+)
+PREMIUM_FREQUENCIES = frozenset({"Monthly", "Quarterly", "HalfYearly", "Annual"})
+PREMIUM_FREQUENCY_NORMALIZE = {
+    "monthly": "Monthly",
+    "quarterly": "Quarterly",
+    "halfyearly": "HalfYearly",
+    "annual": "Annual",
+    "yearly": "Annual",
+}
+GENDER_VALUES = frozenset({"male", "female"})
+PREVIEW_STATUS_VALUES = frozenset({"Approved", "Rejected", "Pending"})
+HEALTH_YES_NO = frozenset({"yes", "no"})
+
+
+def _normalize_kyc(value: str) -> str | None:
+    """Return Passport or IC if value maps to a valid KYC type, else None."""
+    if not value:
+        return None
+    s = value.strip()
+    if s in KYC_TYPES:
+        return s
+    return KYC_NORMALIZE.get(s.lower())
+
+
+def _normalize_gender(value: str) -> str | None:
+    """Return male or female if value maps to a valid gender, else None."""
+    if not value:
+        return None
+    key = value.strip().lower()
+    if key in GENDER_VALUES:
+        return key
+    return None
+
+
+def _normalize_premium_frequency(value: str) -> str | None:
+    """Return one of Monthly, Quarterly, HalfYearly, Annual if value maps, else None."""
+    if not value:
+        return None
+    s = value.strip()
+    if s in PREMIUM_FREQUENCIES:
+        return s
+    key = s.lower().replace(" ", "").replace("-", "")
+    return PREMIUM_FREQUENCY_NORMALIZE.get(key)
 
 
 def _user_facing_error(msg: str, tell_user: str | None = None) -> str:
@@ -244,6 +294,8 @@ async def create_customer(
     kycAuthenticationCKYC (Passport or IC). Optional: gender, kycIdNumber, nationality, etc.
     Do not wait for the KYC document image or kycIdNumber; create the customer first,
     then request the document upload and use upload_kyc_document.
+    Step 1 completion (per UI) also requires gender, kycIdNumber, and KYC document upload
+    after creation; collect these before suggesting the user move to Step 2.
 
     Args:
         full_name: Customer's full name.
@@ -251,8 +303,8 @@ async def create_customer(
         mobile_number: Customer's mobile number (e.g. +91 88382 60060 or 918838260060); spaces are allowed and will be normalized.
         dob: Date of birth in YYYY-MM-DD format (e.g. 1998-01-12).
         is_proposer_same_as_life_insured: True if proposer and life insured are the same.
-        kyc_authentication_ckyc: KYC document type: Passport or IC.
-        gender: Optional; male, female, or other.
+        kyc_authentication_ckyc: KYC document type: Passport or IC (only these values).
+        gender: Optional; male or female (API accepts only these).
         kyc_id_number: Optional; ID number from KYC document.
         age: Optional; age in years (can be derived from dob).
         kyc_id_proof: Optional; URL of uploaded KYC document.
@@ -281,6 +333,44 @@ async def create_customer(
             "API key is not configured. Set API_KEY.",
             "We're having a configuration issue; please try again later or contact support.",
         )
+    full_name = (full_name or "").strip()
+    if not full_name:
+        return _user_facing_error(
+            "full_name is required and cannot be empty.",
+            "Please provide your full name so we can create your application.",
+        )
+    email_id = (email_id or "").strip()
+    if not email_id:
+        return _user_facing_error(
+            "email_id is required and cannot be empty.",
+            "Please provide your email address so we can create your application.",
+        )
+    dob = (dob or "").strip()
+    if not dob:
+        return _user_facing_error(
+            "dob is required and cannot be empty.",
+            "Please provide your date of birth (YYYY-MM-DD) so we can create your application.",
+        )
+    if not re.match(r"^\d{4}-\d{2}-\d{2}$", dob):
+        return _user_facing_error(
+            "dob must be in YYYY-MM-DD format.",
+            "Please provide your date of birth in YYYY-MM-DD format (e.g. 1998-01-12).",
+        )
+    kyc_normalized = _normalize_kyc(kyc_authentication_ckyc)
+    if kyc_normalized is None:
+        return _user_facing_error(
+            "kyc_authentication_ckyc must be Passport or IC.",
+            "Please specify KYC document type: Passport or IC.",
+        )
+    kyc_authentication_ckyc = kyc_normalized
+    if gender is not None:
+        gender_normalized = _normalize_gender(gender)
+        if gender_normalized is None:
+            return _user_facing_error(
+                "gender must be male or female.",
+                "Please specify gender as male or female.",
+            )
+        gender = gender_normalized
     mobile_number = (mobile_number or "").replace(" ", "").strip()
     if not mobile_number:
         return _user_facing_error(
@@ -383,15 +473,24 @@ async def update_customer(
     id_proof: str | None = None,
     bank_statement: str | None = None,
     address_proof: str | None = None,
+    bank_name: str | None = None,
+    bank_number: str | None = None,
+    ifsc_code: str | None = None,
+    other_bank_details: str | None = None,
     height: str | None = None,
     weight: str | None = None,
     smoking_status: str | None = None,
+    smoking_count: str | None = None,
     diagnosed_conditions_diabetes: str | None = None,
     recent_abnormal_medical_test: str | None = None,
     recent_symptoms_in_last_6_month: str | None = None,
     family_heart_history_stroke: str | None = None,
     pre_existing_conditions: str | None = None,
     major_surgery_history: str | None = None,
+    recent_symptoms_in_last_6_month_details: str | None = None,
+    family_heart_history_stroke_details: str | None = None,
+    pre_existing_conditions_details: str | None = None,
+    major_surgery_history_details: str | None = None,
     has_existing_policy: str | None = None,
     policy_number: str | None = None,
     sum_assured: str | None = None,
@@ -411,12 +510,14 @@ async def update_customer(
     payment_link_sent_date: str | None = None,
     is_preview_sent: bool | None = None,
     preview_sent_date: str | None = None,
+    submission_date: str | None = None,
+    reason_for_rejection: str | None = None,
 ) -> str:
     """Update an existing customer in the backend API.
 
     Step 2: save needs analysis (occupation, priorityBasedOnNeeds, riskProfile, productWithPlan).
     Step 3: save benefit illustration (policyTerm, premiumPayingTermsInYear, premiumFrequency, premium, sumInsured, currency, productWithPlan, kycIdProof).
-    Step 4: save full proposal (personal, residentialAddress, documents, health, nominees).
+    Step 4: save full proposal (personal, residentialAddress, documents, health, nominees). For full address use residential_address (JSON: address, country, state, city, pincode, landmark, telephone, annualIncome, uanNumber); input postalCode is mapped to pincode for the API. Partial params are for overrides. height/weight are sent as strings (backend String, maxlength 10). smoking_count is sent as number when smoking_status is yes. Nominees: backend expects name, dob, gender, relationship, percentage; id is optional. existingPolicyProof is optional and may not be in all API specs.
     Step 5: save declaration (acceptedTermsAndConditions, eSignature, eSignatureDate). If previewStatus is Rejected, do not call until status changes.
     Step 6: status, paymentCompleted, paymentDate, paymentLinkEmailSent, paymentLinkSentDate, isPreviewSent, previewSentDate.
     Customer ID comes from config. Send only the fields you have collected (partial updates supported).
@@ -431,7 +532,7 @@ async def update_customer(
         product_with_plan: JSON string of productWithPlan object (Step 2/3).
         policy_term: Policy term in years (Step 3).
         premium_paying_terms_in_year: Premium paying term in years (Step 3).
-        premium_frequency: e.g. Annual, Monthly (Step 3).
+        premium_frequency: One of Monthly, Quarterly, HalfYearly, Annual (Step 3).
         premium: Premium amount (Step 3).
         sum_insured: Sum insured (Step 3).
         currency: Currency code (Step 3).
@@ -441,39 +542,50 @@ async def update_customer(
         marital_status: Marital status (Step 4).
         educational_qualification: Education (Step 4).
         residential_status: Residential status (Step 4).
-        residential_address: JSON string for full address object: address, country, state, city, postalCode, landmark, telephone, annualIncome, uanNumber (Step 4).
+        residential_address: JSON string for full address object: address, country, state, city, pincode (or postalCode; mapped to pincode), landmark, telephone, annualIncome, uanNumber (Step 4).
         age_proof: Age proof document URL (Step 4).
         id_proof: ID proof URL (Step 4).
         bank_statement: Bank statement URL (Step 4).
         address_proof: Address proof URL (Step 4).
-        height: Height (Step 4).
-        weight: Weight (Step 4).
+        bank_name: Bank name (Step 4, optional).
+        bank_number: Bank account number (Step 4, optional).
+        ifsc_code: IFSC code (Step 4, optional).
+        other_bank_details: Other bank details (Step 4, optional).
+        height: Height (Step 4); sent as string (backend String, maxlength 10).
+        weight: Weight (Step 4); sent as string (backend String, maxlength 10).
         smoking_status: yes or no (Step 4).
+        smoking_count: Optional; when smoking_status is yes; sent as number (Step 4).
         diagnosed_conditions_diabetes: yes or no (Step 4).
         recent_abnormal_medical_test: yes or no (Step 4).
         recent_symptoms_in_last_6_month: yes or no (Step 4).
         family_heart_history_stroke: yes or no (Step 4).
         pre_existing_conditions: yes or no (Step 4).
         major_surgery_history: yes or no (Step 4).
+        recent_symptoms_in_last_6_month_details: Optional JSON object when recent_symptoms_in_last_6_month is yes; keys: disease, duration, complaintsAndDiagnosis, treatment, phsycisianNameAndHospital, uploadReportsOrSupportingDocuments (Step 4).
+        family_heart_history_stroke_details: Optional JSON object when family_heart_history_stroke is yes; same keys as above (Step 4).
+        pre_existing_conditions_details: Optional JSON object when pre_existing_conditions is yes; same keys as above (Step 4).
+        major_surgery_history_details: Optional JSON object when major_surgery_history is yes; same keys as above (Step 4).
         has_existing_policy: yes or no (Step 4).
         policy_number: Existing policy number if hasExistingPolicy (Step 4).
         sum_assured: Existing sum assured (Step 4).
         name_of_insurer: Existing insurer name (Step 4).
         year_of_issue: Year of issue (Step 4).
         existing_policy_proof: Existing policy proof URL (Step 4).
-        nominees: JSON string array of {id, name, dob, gender, relationship, percentage} (Step 4).
+        nominees: JSON string array of {name, dob, gender, relationship, percentage}; gender must be male or female per nominee; id optional (Step 4).
         accepted_terms_and_conditions: True when customer accepts terms (Step 5).
         e_signature: URL of uploaded signature image (Step 5).
         e_signature_date: ISO date of signature (Step 5).
-        preview_status: Approved, Rejected, or Pending (Step 5).
+        preview_status: One of Approved, Rejected, Pending (Step 5).
         preview_reason_for_rejection: Reason if preview rejected (Step 5).
-        status: InProgress, UnderReview, Approved, PendingPayment, Active (Step 6).
+        status: One of InProgress, UnderReview, Approved, PendingPayment, Active, Rejected, UnderwritingFailed (Step 6).
         payment_completed: True when payment done (Step 6).
         payment_date: ISO date of payment (Step 6).
         payment_link_email_sent: True when payment link email sent (Step 6).
         payment_link_sent_date: ISO date (Step 6).
         is_preview_sent: True when preview email sent (Step 4).
         preview_sent_date: ISO date when preview sent (Step 4).
+        submission_date: ISO date of application submission (optional).
+        reason_for_rejection: Reason for rejection if applicable (optional).
     """
     ctx = runtime.context
     api_base_url = ctx.api_base_url
@@ -517,21 +629,47 @@ async def update_customer(
     if age is not None:
         body["age"] = age
     if gender is not None:
-        body["gender"] = gender
+        gender_normalized = _normalize_gender(gender)
+        if gender_normalized is None:
+            return _user_facing_error(
+                "gender must be male or female.",
+                "Please specify gender as male or female.",
+            )
+        body["gender"] = gender_normalized
     if kyc_authentication_ckyc is not None:
-        body["kycAuthenticationCKYC"] = kyc_authentication_ckyc
+        kyc_normalized = _normalize_kyc(kyc_authentication_ckyc)
+        if kyc_normalized is None:
+            return _user_facing_error(
+                "kyc_authentication_ckyc must be Passport or IC.",
+                "Please specify KYC document type: Passport or IC.",
+            )
+        body["kycAuthenticationCKYC"] = kyc_normalized
     if kyc_id_number is not None:
         body["kycIdNumber"] = kyc_id_number
     if kyc_id_proof is not None:
         body["kycIdProof"] = kyc_id_proof
     if nationality is not None:
         body["nationality"] = nationality
+    if residential_address is not None:
+        residential_address = residential_address.strip()
+        if residential_address:
+            try:
+                body["residentialAddress"] = json.loads(residential_address)
+                addr = body["residentialAddress"]
+                if isinstance(addr, dict) and "postalCode" in addr:
+                    addr["pincode"] = addr.pop("postalCode")
+            except json.JSONDecodeError as e:
+                return _user_facing_error(
+                    f"residential_address must be valid JSON. {e!s}",
+                    "There was a problem with the address details; please try again.",
+                )
     if (
         residential_address_state is not None
         or residential_address_city is not None
         or residential_address_telephone is not None
     ):
-        body["residentialAddress"] = {}
+        if "residentialAddress" not in body:
+            body["residentialAddress"] = {}
         if residential_address_state is not None:
             body["residentialAddress"]["state"] = residential_address_state
         if residential_address_city is not None:
@@ -539,7 +677,13 @@ async def update_customer(
         if residential_address_telephone is not None:
             body["residentialAddress"]["telephone"] = residential_address_telephone
     if payment_frequency is not None:
-        body["paymentFrequency"] = payment_frequency
+        pf = _normalize_premium_frequency(payment_frequency)
+        if pf is None:
+            return _user_facing_error(
+                "payment_frequency must be one of: Monthly, Quarterly, HalfYearly, Annual.",
+                "Please choose payment frequency: Monthly, Quarterly, HalfYearly, or Annual.",
+            )
+        body["paymentFrequency"] = pf
     if product_with_plan is not None:
         product_with_plan = product_with_plan.strip()
         if not product_with_plan:
@@ -559,7 +703,13 @@ async def update_customer(
     if premium_paying_terms_in_year is not None:
         body["premiumPayingTermsInYear"] = premium_paying_terms_in_year
     if premium_frequency is not None:
-        body["premiumFrequency"] = premium_frequency
+        pf = _normalize_premium_frequency(premium_frequency)
+        if pf is None:
+            return _user_facing_error(
+                "premium_frequency must be one of: Monthly, Quarterly, HalfYearly, Annual.",
+                "Please choose premium frequency: Monthly, Quarterly, HalfYearly, or Annual.",
+            )
+        body["premiumFrequency"] = pf
     if premium is not None:
         body["premium"] = premium
     if sum_insured is not None:
@@ -586,12 +736,31 @@ async def update_customer(
         body["bankStatement"] = bank_statement
     if address_proof is not None:
         body["addressProof"] = address_proof
+    if bank_name is not None:
+        body["bankName"] = bank_name
+    if bank_number is not None:
+        body["bankNumber"] = bank_number
+    if ifsc_code is not None:
+        body["IFSCcode"] = ifsc_code
+    if other_bank_details is not None:
+        body["otherBankDetails"] = other_bank_details
     if height is not None:
-        body["height"] = height
+        s = str(height).strip()[:10]
+        body["height"] = s
     if weight is not None:
-        body["weight"] = weight
+        s = str(weight).strip()[:10]
+        body["weight"] = s
     if smoking_status is not None:
         body["smokingStatus"] = smoking_status
+    if smoking_count is not None:
+        try:
+            s = str(smoking_count).strip()
+            body["smokingCount"] = int(s) if s.isdigit() else float(s)
+        except (ValueError, TypeError):
+            return _user_facing_error(
+                "smoking_count must be a valid number.",
+                "Please provide smoking count as a number.",
+            )
     if diagnosed_conditions_diabetes is not None:
         body["diagnosed_conditions_diabetes"] = diagnosed_conditions_diabetes
     if recent_abnormal_medical_test is not None:
@@ -604,6 +773,26 @@ async def update_customer(
         body["pre_existing_conditions"] = pre_existing_conditions
     if major_surgery_history is not None:
         body["major_surgery_history"] = major_surgery_history
+    for details_param, body_key in [
+        (recent_symptoms_in_last_6_month_details, "recent_symptoms_in_last_6Month_details"),
+        (family_heart_history_stroke_details, "family_heart_history_stroke_details"),
+        (pre_existing_conditions_details, "pre_existing_conditions_details"),
+        (major_surgery_history_details, "major_surgery_history_details"),
+    ]:
+        if details_param is not None and details_param.strip():
+            try:
+                parsed = json.loads(details_param)
+                if not isinstance(parsed, dict):
+                    return _user_facing_error(
+                        f"{body_key} must be a JSON object.",
+                        "Please provide the health details as a valid JSON object.",
+                    )
+                body[body_key] = parsed
+            except json.JSONDecodeError as e:
+                return _user_facing_error(
+                    f"{body_key} must be valid JSON. {e!s}",
+                    "Please check the health details format and try again.",
+                )
     if has_existing_policy is not None:
         body["hasExistingPolicy"] = has_existing_policy
     if policy_number is not None:
@@ -624,22 +813,33 @@ async def update_customer(
                 "Please provide at least one nominee.",
             )
         try:
-            body["nominees"] = json.loads(nominees)
+            parsed_nominees = json.loads(nominees)
+            if not isinstance(parsed_nominees, list):
+                return _user_facing_error(
+                    "nominees must be a JSON array.",
+                    "Please provide nominees as a list of objects with name, dob, gender, relationship, percentage.",
+                )
+            for i, nom in enumerate(parsed_nominees):
+                if not isinstance(nom, dict):
+                    return _user_facing_error(
+                        f"nominees[{i}] must be an object.",
+                        "Each nominee must be an object with name, dob, gender, relationship, percentage.",
+                    )
+                g = nom.get("gender")
+                if g is not None and str(g).strip():
+                    g_norm = _normalize_gender(str(g))
+                    if g_norm is None:
+                        return _user_facing_error(
+                            f"nominees[{i}].gender must be male or female (got {g!r}).",
+                            "Each nominee's gender must be male or female.",
+                        )
+                    nom["gender"] = g_norm
+            body["nominees"] = parsed_nominees
         except json.JSONDecodeError as e:
             return _user_facing_error(
                 f"nominees must be valid JSON array. {e!s}",
                 "There was a problem with the nominee details; please check the format and try again.",
             )
-    if residential_address is not None:
-        residential_address = residential_address.strip()
-        if residential_address:
-            try:
-                body["residentialAddress"] = json.loads(residential_address)
-            except json.JSONDecodeError as e:
-                return _user_facing_error(
-                    f"residential_address must be valid JSON. {e!s}",
-                    "There was a problem with the address details; please try again.",
-                )
     if accepted_terms_and_conditions is not None:
         body["acceptedTermsAndConditions"] = accepted_terms_and_conditions
     if e_signature is not None:
@@ -647,11 +847,23 @@ async def update_customer(
     if e_signature_date is not None:
         body["eSignatureDate"] = e_signature_date
     if preview_status is not None:
-        body["previewStatus"] = preview_status
+        ps = preview_status.strip()
+        if ps not in PREVIEW_STATUS_VALUES:
+            return _user_facing_error(
+                "preview_status must be one of: Approved, Rejected, Pending.",
+                "Please use a valid preview status.",
+            )
+        body["previewStatus"] = ps
     if preview_reason_for_rejection is not None:
         body["previewReasonForRejection"] = preview_reason_for_rejection
     if status is not None:
-        body["status"] = status
+        st = status.strip()
+        if st not in CUSTOMER_STATUS_VALUES:
+            return _user_facing_error(
+                "status must be one of: InProgress, PendingPayment, Active, Rejected, UnderReview, UnderwritingFailed, Approved.",
+                "Please use a valid customer status.",
+            )
+        body["status"] = st
     if payment_completed is not None:
         body["paymentCompleted"] = payment_completed
     if payment_date is not None:
@@ -664,6 +876,10 @@ async def update_customer(
         body["isPreviewSent"] = is_preview_sent
     if preview_sent_date is not None:
         body["previewSentDate"] = preview_sent_date
+    if submission_date is not None:
+        body["submissionDate"] = submission_date
+    if reason_for_rejection is not None:
+        body["reasonForRejection"] = reason_for_rejection
     if not body:
         return _user_facing_error(
             "Provide at least one field to update.",
@@ -796,6 +1012,102 @@ async def upload_kyc_file(
     return msg
 
 
+# Step 4 proposal document field names (document_type -> API body key)
+_PROPOSAL_DOCUMENT_FIELD: dict[str, str] = {
+    "id_proof": "idProof",
+    "bank_statement": "bankStatement",
+    "address_proof": "addressProof",
+}
+
+
+async def upload_proposal_document_file(
+    api_base_url: str,
+    api_key: str,
+    user_id: str,
+    customer_id: str,
+    file_content_base64: str,
+    filename: str,
+    document_type: str,
+    accept_language: str = "",
+) -> str:
+    """Upload a Step 4 proposal document (id proof, bank statement, or address proof) and update the customer with the URL.
+
+    Used by the upload_proposal_document tool.
+    document_type must be one of: id_proof, bank_statement, address_proof.
+    """
+    field_key = _PROPOSAL_DOCUMENT_FIELD.get(document_type)
+    if not field_key:
+        return _user_facing_error(
+            f"document_type must be one of: id_proof, bank_statement, address_proof; got {document_type!r}.",
+            "We couldn't identify the document type; please specify ID proof, bank statement, or address proof.",
+        )
+    filename = (filename or "document.jpg").strip()
+    try:
+        content_bytes = base64.b64decode(_sanitize_base64(file_content_base64), validate=True)
+    except Exception as e:
+        return _user_facing_error(
+            f"invalid base64 file content: {e!s}",
+            "The document could not be read; please try uploading again or use another format.",
+        )
+    mime_type = _mime_type_from_filename(filename)
+    upload_url = f"{api_base_url.rstrip('/')}/file-upload/single/file"
+    upload_headers = _upload_headers(api_key, user_id)
+    try:
+        async with httpx.AsyncClient() as client:
+            resp = await client.post(
+                upload_url,
+                headers=upload_headers,
+                files={"file": (filename, content_bytes, mime_type)},
+                data={"folder": "customer-onboarding", "fileType": "image"},
+                timeout=60.0,
+            )
+            resp.raise_for_status()
+            data = resp.json()
+    except httpx.HTTPStatusError as e:
+        return _user_facing_error(
+            f"API error uploading file: {e.response.status_code}: {e.response.text}",
+            "We couldn't upload the document right now; please try again in a moment.",
+        )
+    except Exception as e:
+        return _user_facing_error(
+            f"Uploading file failed: {e!s}",
+            "Something went wrong uploading your document; please try again.",
+        )
+    if not data.get("success") or not isinstance(data.get("data"), dict):
+        return _user_facing_error(
+            "upload response missing success or data.",
+            "We couldn't process the upload; please try again.",
+        )
+    file_url = data["data"].get("fileUrl")
+    if not file_url:
+        return _user_facing_error(
+            "upload response missing data.fileUrl.",
+            "We couldn't process the upload; please try again.",
+        )
+    put_url = f"{api_base_url.rstrip('/')}/customers/{customer_id}"
+    put_headers = _api_headers(api_key, user_id, accept_language or None)
+    body: dict[str, Any] = {field_key: file_url}
+    try:
+        async with httpx.AsyncClient() as client:
+            put_resp = await client.put(
+                put_url, headers=put_headers, json=body, timeout=30.0
+            )
+            put_resp.raise_for_status()
+            logger.info("Proposal document (%s) uploaded and customer updated: %s", document_type, file_url)
+    except httpx.HTTPStatusError as e:
+        return _user_facing_error(
+            f"File uploaded but API error updating customer: {e.response.status_code}: {e.response.text}",
+            "The document was uploaded but we couldn't save it; please try again.",
+        )
+    except Exception as e:
+        return _user_facing_error(
+            f"File uploaded but error updating customer: {e!s}",
+            "The document was uploaded but something went wrong; please try again.",
+        )
+    label = {"id_proof": "ID proof", "bank_statement": "Bank statement", "address_proof": "Address proof"}.get(document_type, document_type)
+    return f"{label} uploaded and customer updated with {field_key}."
+
+
 @tool
 async def upload_kyc_document(
     file_path: str,
@@ -858,6 +1170,72 @@ async def upload_kyc_document(
         file_content_base64,
         filename,
         kyc_id_number,
+        getattr(ctx, "accept_language", "") or "",
+    )
+
+
+@tool
+async def upload_proposal_document(
+    file_path: str,
+    document_type: str,
+    filename: str | None = None,
+    *,
+    runtime: ToolRuntime[Context],
+) -> str:
+    """Upload a Step 4 proposal document (ID proof, bank statement, or address proof) and update the customer with the document URL.
+
+    Use when the user attaches an image that is clearly an ID proof (additional to KYC), bank statement, or address proof document in Step 4 (Application details).
+    Use the file_path provided in the system message when the user has attached an image.
+    Customer ID comes from config. Document type must be exactly one of: id_proof, bank_statement, address_proof.
+
+    Args:
+        file_path: Path to the image file (e.g. the path provided in the system message for the user's attachment).
+        document_type: One of: id_proof (maps to idProof), bank_statement (maps to bankStatement), address_proof (maps to addressProof).
+        filename: Optional; original filename for upload. Defaults to the basename of file_path.
+    """
+    if not os.path.isfile(file_path):
+        return _user_facing_error(
+            f"file_path does not exist or is not a file: {file_path!r}",
+            "We couldn't find the document; please attach it again.",
+        )
+    filename = (filename or os.path.basename(file_path)).strip() or "document.jpg"
+    try:
+        content_bytes = open(file_path, "rb").read()
+    except OSError as e:
+        return _user_facing_error(
+            f"could not read file at {file_path!r}: {e!s}",
+            "We couldn't read the document; please try attaching it again.",
+        )
+    file_content_base64 = base64.b64encode(content_bytes).decode("ascii")
+    ctx = runtime.context
+    api_base_url = (ctx.api_base_url or "").strip()
+    api_key = ctx.api_key or ""
+    user_id = ctx.user_id or ""
+    customer_id = (ctx.customer_id or "").strip()
+    if not api_base_url:
+        return _user_facing_error(
+            "API base URL is not configured. Set API_BASE_URL.",
+            "We're having a configuration issue; please try again later or contact support.",
+        )
+    if not api_key:
+        return _user_facing_error(
+            "API key is not configured. Set API_KEY.",
+            "We're having a configuration issue; please try again later or contact support.",
+        )
+    if not customer_id:
+        return _user_facing_error(
+            "Customer ID is not configured. Set CUSTOMER_ID to upload a proposal document.",
+            "We need to create your application first; please complete the earlier steps, then you can upload your document.",
+        )
+    doc_type = document_type.strip().lower().replace(" ", "_")
+    return await upload_proposal_document_file(
+        api_base_url,
+        api_key,
+        user_id,
+        customer_id,
+        file_content_base64,
+        filename,
+        doc_type,
         getattr(ctx, "accept_language", "") or "",
     )
 
@@ -1183,6 +1561,11 @@ async def send_to_underwriting(
             return _user_facing_error(
                 "Application is not ready to send to underwriting; current status is Active.",
                 "Onboarding is already complete.",
+            )
+        if status == "UnderwritingFailed":
+            return _user_facing_error(
+                "Application is not ready to send to underwriting; current status is UnderwritingFailed.",
+                "Underwriting was not completed for this application; please contact support for next steps.",
             )
         return _user_facing_error(
             f"Application is not ready to send to underwriting; current status is {status or 'unknown'}.",

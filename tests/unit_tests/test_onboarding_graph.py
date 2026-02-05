@@ -506,6 +506,154 @@ async def test_create_customer_includes_step1_defaults(mock_client_class) -> Non
     assert body["paymentLinkEmailSent"] is False
 
 
+async def test_create_customer_rejects_empty_full_name() -> None:
+    """create_customer returns error when full_name is empty or whitespace."""
+    runtime = _MockRuntime(
+        Context(
+            user_id="u1",
+            api_base_url="https://api.test.com",
+            api_key="key",
+        )
+    )
+    result = await tools.create_customer.coroutine(
+        full_name="   ",
+        email_id="a@b.com",
+        mobile_number="1234567890",
+        dob="1990-01-15",
+        is_proposer_same_as_life_insured=True,
+        kyc_authentication_ckyc="Passport",
+        runtime=runtime,
+    )
+    assert "Error:" in result
+    assert "full_name" in result
+    assert "Tell the user:" in result
+
+
+async def test_create_customer_rejects_empty_email_id() -> None:
+    """create_customer returns error when email_id is empty."""
+    runtime = _MockRuntime(
+        Context(user_id="u1", api_base_url="https://api.test.com", api_key="key")
+    )
+    result = await tools.create_customer.coroutine(
+        full_name="Jane Doe",
+        email_id="",
+        mobile_number="1234567890",
+        dob="1990-01-15",
+        is_proposer_same_as_life_insured=True,
+        kyc_authentication_ckyc="IC",
+        runtime=runtime,
+    )
+    assert "Error:" in result
+    assert "email_id" in result
+
+
+async def test_create_customer_rejects_empty_dob() -> None:
+    """create_customer returns error when dob is empty."""
+    runtime = _MockRuntime(
+        Context(user_id="u1", api_base_url="https://api.test.com", api_key="key")
+    )
+    result = await tools.create_customer.coroutine(
+        full_name="Jane Doe",
+        email_id="j@b.com",
+        mobile_number="1234567890",
+        dob="  ",
+        is_proposer_same_as_life_insured=True,
+        kyc_authentication_ckyc="Passport",
+        runtime=runtime,
+    )
+    assert "Error:" in result
+    assert "dob" in result
+
+
+async def test_create_customer_rejects_invalid_dob_format() -> None:
+    """create_customer returns error when dob is not YYYY-MM-DD."""
+    runtime = _MockRuntime(
+        Context(user_id="u1", api_base_url="https://api.test.com", api_key="key")
+    )
+    result = await tools.create_customer.coroutine(
+        full_name="Jane Doe",
+        email_id="j@b.com",
+        mobile_number="1234567890",
+        dob="01-15-1990",
+        is_proposer_same_as_life_insured=True,
+        kyc_authentication_ckyc="Passport",
+        runtime=runtime,
+    )
+    assert "Error:" in result
+    assert "YYYY-MM-DD" in result
+
+
+async def test_create_customer_rejects_invalid_kyc_type() -> None:
+    """create_customer returns error when kyc_authentication_ckyc is not Passport or IC."""
+    runtime = _MockRuntime(
+        Context(user_id="u1", api_base_url="https://api.test.com", api_key="key")
+    )
+    result = await tools.create_customer.coroutine(
+        full_name="Jane Doe",
+        email_id="j@b.com",
+        mobile_number="1234567890",
+        dob="1990-01-15",
+        is_proposer_same_as_life_insured=True,
+        kyc_authentication_ckyc="DriversLicense",
+        runtime=runtime,
+    )
+    assert "Error:" in result
+    assert "Passport" in result and "IC" in result
+
+
+async def test_create_customer_rejects_invalid_gender() -> None:
+    """create_customer returns error when gender is not male or female."""
+    runtime = _MockRuntime(
+        Context(user_id="u1", api_base_url="https://api.test.com", api_key="key")
+    )
+    result = await tools.create_customer.coroutine(
+        full_name="Jane Doe",
+        email_id="j@b.com",
+        mobile_number="1234567890",
+        dob="1990-01-15",
+        is_proposer_same_as_life_insured=True,
+        kyc_authentication_ckyc="Passport",
+        gender="other",
+        runtime=runtime,
+    )
+    assert "Error:" in result
+    assert "male" in result and "female" in result
+
+
+@patch("onboarding_agent.tools.httpx.AsyncClient")
+async def test_create_customer_normalizes_kyc_and_gender(mock_client_class) -> None:
+    """create_customer normalizes lowercase kyc (passport->Passport) and gender (Female->female) and sends to API."""
+    mock_resp = MagicMock()
+    mock_resp.raise_for_status = MagicMock()
+    mock_resp.json.return_value = {"id": "new-1", "fullName": "Test"}
+    mock_client = AsyncMock()
+    mock_client.post = AsyncMock(return_value=mock_resp)
+    mock_client.__aenter__ = AsyncMock(return_value=mock_client)
+    mock_client.__aexit__ = AsyncMock(return_value=None)
+    mock_client_class.return_value = mock_client
+
+    runtime = _MockRuntime(
+        Context(
+            user_id="u1",
+            api_base_url="https://api.test.com",
+            api_key="key",
+        )
+    )
+    await tools.create_customer.coroutine(
+        full_name="Test User",
+        email_id="test@example.com",
+        mobile_number="+60123456789",
+        dob="1990-01-15",
+        is_proposer_same_as_life_insured=True,
+        kyc_authentication_ckyc="passport",
+        gender="Female",
+        runtime=runtime,
+    )
+    body = mock_client.post.call_args[1]["json"]
+    assert body["kycAuthenticationCKYC"] == "Passport"
+    assert body["gender"] == "female"
+
+
 @patch("onboarding_agent.tools.httpx.AsyncClient")
 async def test_update_customer_mocked(mock_client_class) -> None:
     """Test update_customer sends PUT to .../customers/{id} with correct body."""
@@ -621,6 +769,106 @@ async def test_update_customer_product_with_plan_mocked(mock_client_class) -> No
     assert json_body["productWithPlan"]["coverage"] == []
     assert json_body["productWithPlan"]["riders"] == []
     assert json_body["productWithPlan"]["plans"] == []
+
+
+async def test_update_customer_rejects_invalid_premium_frequency() -> None:
+    """update_customer returns error when premium_frequency is not Monthly/Quarterly/HalfYearly/Annual."""
+    runtime = _MockRuntime(
+        Context(
+            user_id="u1",
+            customer_id="cust-123",
+            api_base_url="https://api.test.com",
+            api_key="key",
+        )
+    )
+    result = await tools.update_customer.coroutine(
+        runtime=runtime,
+        premium_frequency="Weekly",
+    )
+    assert "Error:" in result
+    assert "Monthly" in result and "Annual" in result
+
+
+async def test_update_customer_rejects_invalid_status() -> None:
+    """update_customer returns error when status is not a valid CustomerStatus."""
+    runtime = _MockRuntime(
+        Context(
+            user_id="u1",
+            customer_id="cust-123",
+            api_base_url="https://api.test.com",
+            api_key="key",
+        )
+    )
+    result = await tools.update_customer.coroutine(
+        runtime=runtime,
+        status="InvalidStatus",
+    )
+    assert "Error:" in result
+    assert "status" in result.lower()
+
+
+async def test_update_customer_rejects_invalid_nominee_gender() -> None:
+    """update_customer returns error when a nominee has gender not male or female."""
+    runtime = _MockRuntime(
+        Context(
+            user_id="u1",
+            customer_id="cust-123",
+            api_base_url="https://api.test.com",
+            api_key="key",
+        )
+    )
+    result = await tools.update_customer.coroutine(
+        runtime=runtime,
+        nominees='[{"name":"N1","dob":"2000-01-01","gender":"other","relationship":"Spouse","percentage":100}]',
+    )
+    assert "Error:" in result
+    assert "nominee" in result.lower() and ("male" in result or "female" in result)
+
+
+@patch("onboarding_agent.tools.httpx.AsyncClient")
+async def test_update_customer_normalizes_premium_frequency(mock_client_class) -> None:
+    """update_customer normalizes premium_frequency (e.g. annual -> Annual) and sends to API."""
+    mock_resp = MagicMock()
+    mock_resp.raise_for_status = MagicMock()
+    mock_resp.json.return_value = {"id": "cust-123"}
+    mock_client = AsyncMock()
+    mock_client.put = AsyncMock(return_value=mock_resp)
+    mock_client.__aenter__ = AsyncMock(return_value=mock_client)
+    mock_client.__aexit__ = AsyncMock(return_value=None)
+    mock_client_class.return_value = mock_client
+
+    runtime = _MockRuntime(
+        Context(
+            user_id="u1",
+            customer_id="cust-123",
+            api_base_url="https://api.test.com",
+            api_key="key",
+        )
+    )
+    await tools.update_customer.coroutine(
+        runtime=runtime,
+        premium_frequency="quarterly",
+    )
+    assert mock_client.put.call_args[1]["json"]["premiumFrequency"] == "Quarterly"
+
+
+@patch("onboarding_agent.tools._fetch_customer")
+async def test_send_to_underwriting_underwriting_failed_status(mock_fetch) -> None:
+    """send_to_underwriting returns clear error when customer status is UnderwritingFailed."""
+    mock_fetch.return_value = ({"status": "UnderwritingFailed"}, "")
+    runtime = _MockRuntime(
+        Context(
+            user_id="u1",
+            customer_id="cust-123",
+            api_base_url="https://api.test.com",
+            api_key="key",
+        )
+    )
+    result = await tools.send_to_underwriting.coroutine(runtime=runtime)
+    assert "Error:" in result
+    assert "UnderwritingFailed" in result
+    assert "Tell the user:" in result
+    mock_fetch.assert_called_once()
 
 
 @patch("onboarding_agent.tools.httpx.AsyncClient")
